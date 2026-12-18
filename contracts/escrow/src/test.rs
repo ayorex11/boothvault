@@ -6,6 +6,7 @@ use soroban_sdk::{
 };
 
 const PRICE: i128 = 100;
+const BOND: i128 = 200;
 const EVENT_TIME: u64 = 2_000;
 const WINDOW: u64 = 500;
 
@@ -15,6 +16,7 @@ struct Ctx {
     token: Address,
     organiser: Address,
     vendor: Address,
+    buyer: Address,
 }
 
 fn set_time(env: &Env, t: u64) {
@@ -33,95 +35,135 @@ fn setup() -> Ctx {
     let admin = Address::generate(&env);
     let organiser = Address::generate(&env);
     let vendor = Address::generate(&env);
+    let buyer = Address::generate(&env);
 
     let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
     let token = sac.address();
-    token::StellarAssetClient::new(&env, &token).mint(&vendor, &1_000);
+    let sac_client = token::StellarAssetClient::new(&env, &token);
+    sac_client.mint(&vendor, &1_000);
+    sac_client.mint(&organiser, &1_000);
+    sac_client.mint(&buyer, &1_000);
 
     let id = env.register(EscrowContract, (admin, token.clone()));
     let client = EscrowContractClient::new(&env, &id);
-    Ctx { env, client, token, organiser, vendor }
+    Ctx { env, client, token, organiser, vendor, buyer }
 }
 
-fn create(ctx: &Ctx, capacity: u32) -> u32 {
+fn create(ctx: &Ctx, capacity: u32, bond: i128) -> u32 {
     ctx.client
-        .create_event(&ctx.organiser, &PRICE, &capacity, &EVENT_TIME, &WINDOW)
+        .create_event(&ctx.organiser, &PRICE, &capacity, &EVENT_TIME, &WINDOW, &bond)
 }
 
 #[test]
-fn happy_path_release_after_window() {
+fn happy_path_release_and_bond_back() {
     let ctx = setup();
-    let ev = create(&ctx, 5);
+    let ev = create(&ctx, 5, BOND);
+    assert_eq!(bal(&ctx, &ctx.organiser), 800);
     let bk = ctx.client.book(&ctx.vendor, &ev);
     assert_eq!(bal(&ctx, &ctx.vendor), 900);
 
     set_time(&ctx.env, EVENT_TIME + 10);
     ctx.client.confirm_completion(&ev);
-
-    // too early: window still open
     assert!(ctx.client.try_release(&bk).is_err());
+    assert!(ctx.client.try_reclaim_bond(&ev).is_err());
 
     set_time(&ctx.env, EVENT_TIME + 10 + WINDOW);
     ctx.client.release(&bk);
-    assert_eq!(bal(&ctx, &ctx.organiser), PRICE);
-    assert_eq!(ctx.client.get_booking(&bk).status, BookingStatus::Released);
-
-    // cannot release twice
+    assert_eq!(bal(&ctx, &ctx.organiser), 900);
+    ctx.client.reclaim_bond(&ev);
+    assert_eq!(bal(&ctx, &ctx.organiser), 1_100);
     assert!(ctx.client.try_release(&bk).is_err());
+    assert!(ctx.client.try_reclaim_bond(&ev).is_err());
+
+    let s = ctx.client.get_stats(&ctx.organiser);
+    assert_eq!(s.completed, 1);
+    assert_eq!(s.cancelled, 0);
 }
 
 #[test]
-fn cancel_then_refund() {
+fn cancel_pays_refund_plus_bond() {
     let ctx = setup();
-    let ev = create(&ctx, 5);
+    let ev = create(&ctx, 5, BOND);
     let bk = ctx.client.book(&ctx.vendor, &ev);
 
-    // cannot refund a live event
     assert!(ctx.client.try_refund(&bk).is_err());
-
     ctx.client.cancel_event(&ev);
     ctx.client.refund(&bk);
-    assert_eq!(bal(&ctx, &ctx.vendor), 1_000);
-    assert_eq!(ctx.client.get_booking(&bk).status, BookingStatus::Refunded);
+    // 900 left after booking, then price (100) + whole bond (200) back
+    assert_eq!(bal(&ctx, &ctx.vendor), 1_200);
+    assert_eq!(bal(&ctx, &ctx.organiser), 800);
+    assert_eq!(ctx.client.get_stats(&ctx.organiser).cancelled, 1);
+    // bond is gone, organiser cannot also take it
+    assert!(ctx.client.try_reclaim_bond(&ev).is_err());
 }
 
 #[test]
-fn dispute_locks_funds_and_admin_refunds_vendor() {
+fn cancel_with_no_bookings_returns_bond_and_no_penalty() {
     let ctx = setup();
-    let ev = create(&ctx, 5);
+    let ev = create(&ctx, 5, BOND);
+    ctx.client.cancel_event(&ev);
+    ctx.client.reclaim_bond(&ev);
+    assert_eq!(bal(&ctx, &ctx.organiser), 1_000);
+    assert_eq!(ctx.client.get_stats(&ctx.organiser).cancelled, 0);
+}
+
+#[test]
+fn timeout_refund_pays_bond_share() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, BOND);
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+
+    set_time(&ctx.env, EVENT_TIME + WINDOW);
+    assert!(ctx.client.try_refund(&bk).is_err());
+
+    set_time(&ctx.env, EVENT_TIME + WINDOW + 1);
+    ctx.client.refund(&bk);
+    assert_eq!(bal(&ctx, &ctx.vendor), 1_200);
+    assert_eq!(ctx.client.get_stats(&ctx.organiser).cancelled, 1);
+    assert!(ctx.client.try_confirm_completion(&ev).is_err());
+}
+
+#[test]
+fn dispute_blocks_release_and_bond_until_resolved() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 100);
     let bk = ctx.client.book(&ctx.vendor, &ev);
 
     set_time(&ctx.env, EVENT_TIME + 10);
     ctx.client.confirm_completion(&ev);
     ctx.client.raise_dispute(&bk);
 
-    // even after the window, a disputed booking cannot be released
     set_time(&ctx.env, EVENT_TIME + 10 + WINDOW + 1);
     assert!(ctx.client.try_release(&bk).is_err());
-    assert_eq!(bal(&ctx, &ctx.organiser), 0);
+    assert!(ctx.client.try_reclaim_bond(&ev).is_err());
 
     ctx.client.resolve(&bk, &false);
     assert_eq!(bal(&ctx, &ctx.vendor), 1_000);
     assert_eq!(ctx.client.get_booking(&bk).status, BookingStatus::Refunded);
+    assert_eq!(ctx.client.get_stats(&ctx.organiser).lost_disputes, 1);
+
+    ctx.client.reclaim_bond(&ev);
+    assert_eq!(bal(&ctx, &ctx.organiser), 1_000);
 }
 
 #[test]
 fn dispute_resolved_in_favour_of_organiser() {
     let ctx = setup();
-    let ev = create(&ctx, 5);
+    let ev = create(&ctx, 5, 0);
     let bk = ctx.client.book(&ctx.vendor, &ev);
 
     set_time(&ctx.env, EVENT_TIME + 10);
     ctx.client.confirm_completion(&ev);
     ctx.client.raise_dispute(&bk);
     ctx.client.resolve(&bk, &true);
-    assert_eq!(bal(&ctx, &ctx.organiser), PRICE);
+    assert_eq!(bal(&ctx, &ctx.organiser), 1_100);
+    assert_eq!(ctx.client.get_stats(&ctx.organiser).lost_disputes, 0);
 }
 
 #[test]
 fn cannot_dispute_after_window() {
     let ctx = setup();
-    let ev = create(&ctx, 5);
+    let ev = create(&ctx, 5, 0);
     let bk = ctx.client.book(&ctx.vendor, &ev);
 
     set_time(&ctx.env, EVENT_TIME + 10);
@@ -131,30 +173,13 @@ fn cannot_dispute_after_window() {
 }
 
 #[test]
-fn auto_refund_if_organiser_never_confirms() {
-    let ctx = setup();
-    let ev = create(&ctx, 5);
-    let bk = ctx.client.book(&ctx.vendor, &ev);
-
-    set_time(&ctx.env, EVENT_TIME + WINDOW);
-    assert!(ctx.client.try_refund(&bk).is_err());
-
-    set_time(&ctx.env, EVENT_TIME + WINDOW + 1);
-    ctx.client.refund(&bk);
-    assert_eq!(bal(&ctx, &ctx.vendor), 1_000);
-
-    // organiser can no longer confirm after the deadline
-    assert!(ctx.client.try_confirm_completion(&ev).is_err());
-}
-
-#[test]
 fn sold_out_and_booking_closed() {
     let ctx = setup();
-    let ev = create(&ctx, 1);
+    let ev = create(&ctx, 1, 0);
     ctx.client.book(&ctx.vendor, &ev);
     assert!(ctx.client.try_book(&ctx.vendor, &ev).is_err());
 
-    let ev2 = create(&ctx, 5);
+    let ev2 = create(&ctx, 5, 0);
     set_time(&ctx.env, EVENT_TIME);
     assert!(ctx.client.try_book(&ctx.vendor, &ev2).is_err());
 }
@@ -162,6 +187,52 @@ fn sold_out_and_booking_closed() {
 #[test]
 fn cannot_confirm_before_event() {
     let ctx = setup();
-    let ev = create(&ctx, 5);
+    let ev = create(&ctx, 5, 0);
     assert!(ctx.client.try_confirm_completion(&ev).is_err());
+}
+
+#[test]
+fn resale_moves_ownership_and_pays_royalty() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+
+    ctx.client.list_booking(&bk, &120);
+    // buyer's cap is below the ask: rejected
+    assert!(ctx.client.try_buy_booking(&ctx.buyer, &bk, &119).is_err());
+
+    ctx.client.buy_booking(&ctx.buyer, &bk, &120);
+    // royalty = 5% of 120 = 6
+    assert_eq!(bal(&ctx, &ctx.buyer), 880);
+    assert_eq!(bal(&ctx, &ctx.vendor), 1_014); // 1000 - 100 + 114
+    assert_eq!(bal(&ctx, &ctx.organiser), 1_006);
+    let b = ctx.client.get_booking(&bk);
+    assert_eq!(b.owner, ctx.buyer);
+    assert!(!b.listed);
+
+    // the new owner gets the refund when the event is cancelled
+    ctx.client.cancel_event(&ev);
+    ctx.client.refund(&bk);
+    assert_eq!(bal(&ctx, &ctx.buyer), 980);
+    assert_eq!(bal(&ctx, &ctx.vendor), 1_014);
+}
+
+#[test]
+fn resale_cap_delist_and_cutoff() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+
+    // cap is 150% of face value
+    assert!(ctx.client.try_list_booking(&bk, &151).is_err());
+    ctx.client.list_booking(&bk, &150);
+
+    ctx.client.delist_booking(&bk);
+    assert!(ctx.client.try_buy_booking(&ctx.buyer, &bk, &1_000).is_err());
+
+    // no listing or buying once the event has started
+    ctx.client.list_booking(&bk, &100);
+    set_time(&ctx.env, EVENT_TIME);
+    assert!(ctx.client.try_buy_booking(&ctx.buyer, &bk, &1_000).is_err());
+    assert!(ctx.client.try_list_booking(&bk, &100).is_err());
 }

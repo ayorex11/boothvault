@@ -1,10 +1,14 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, panic_with_error, token, Address, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
+    Address, Env,
 };
 
 const TTL_THRESHOLD: u32 = 100_000;
 const TTL_EXTEND: u32 = 500_000;
+const BPS: i128 = 10_000;
+const ROYALTY_BPS: i128 = 500; // 5% of resale price to the organiser
+const MAX_RESALE_BPS: i128 = 15_000; // resale price capped at 150% of face value
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -18,6 +22,9 @@ pub enum Error {
     AlreadyDone = 6,
     WrongStatus = 7,
     WindowClosed = 8,
+    NotListed = 9,
+    PriceChanged = 10,
+    NothingToClaim = 11,
 }
 
 #[contracttype]
@@ -29,6 +36,7 @@ pub enum DataKey {
     BookingCount,
     Event(u32),
     Booking(u32),
+    Stats(Address),
 }
 
 #[contracttype]
@@ -40,9 +48,23 @@ pub struct Event {
     pub booked: u32,
     pub event_time: u64,
     pub dispute_window: u64,
+    pub bond: i128,
+    pub bond_claimed: bool,
     pub cancelled: bool,
     pub completed: bool,
     pub completed_at: u64,
+    pub open_disputes: u32,
+    pub penalised: bool,
+}
+
+/// On-chain track record of an organiser. The UI turns this into a trust badge.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Stats {
+    pub events_created: u32,
+    pub completed: u32,
+    pub cancelled: u32,
+    pub lost_disputes: u32,
 }
 
 #[contracttype]
@@ -58,13 +80,104 @@ pub enum BookingStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Booking {
     pub event_id: u32,
-    pub vendor: Address,
+    pub owner: Address,
     pub amount: i128,
     pub status: BookingStatus,
+    pub listed: bool,
+    pub ask: i128,
+}
+
+// ---- Events for the backend indexer ----
+
+#[contractevent]
+pub struct EventCreated {
+    #[topic]
+    pub event_id: u32,
+    pub organiser: Address,
+    pub price: i128,
+    pub capacity: u32,
+    pub bond: i128,
+}
+
+#[contractevent]
+pub struct Booked {
+    #[topic]
+    pub event_id: u32,
+    pub booking_id: u32,
+    pub owner: Address,
+}
+
+#[contractevent]
+pub struct EventCancelled {
+    #[topic]
+    pub event_id: u32,
+}
+
+#[contractevent]
+pub struct Completed {
+    #[topic]
+    pub event_id: u32,
+}
+
+#[contractevent]
+pub struct Disputed {
+    #[topic]
+    pub booking_id: u32,
+}
+
+#[contractevent]
+pub struct Released {
+    #[topic]
+    pub booking_id: u32,
+}
+
+#[contractevent]
+pub struct Refunded {
+    #[topic]
+    pub booking_id: u32,
+    pub amount: i128,
+}
+
+#[contractevent]
+pub struct Resolved {
+    #[topic]
+    pub booking_id: u32,
+    pub paid_organiser: bool,
+}
+
+#[contractevent]
+pub struct Listed {
+    #[topic]
+    pub booking_id: u32,
+    pub ask: i128,
+}
+
+#[contractevent]
+pub struct Delisted {
+    #[topic]
+    pub booking_id: u32,
+}
+
+#[contractevent]
+pub struct Sold {
+    #[topic]
+    pub booking_id: u32,
+    pub seller: Address,
+    pub buyer: Address,
+    pub price: i128,
+}
+
+#[contractevent]
+pub struct BondReclaimed {
+    #[topic]
+    pub event_id: u32,
+    pub amount: i128,
 }
 
 #[contract]
 pub struct EscrowContract;
+
+// ---- helpers ----
 
 fn load_event(env: &Env, id: u32) -> Event {
     env.storage()
@@ -92,6 +205,19 @@ fn save_booking(env: &Env, id: u32, b: &Booking) {
     env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND);
 }
 
+fn load_stats(env: &Env, who: &Address) -> Stats {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Stats(who.clone()))
+        .unwrap_or(Stats { events_created: 0, completed: 0, cancelled: 0, lost_disputes: 0 })
+}
+
+fn save_stats(env: &Env, who: &Address, s: &Stats) {
+    let key = DataKey::Stats(who.clone());
+    env.storage().persistent().set(&key, s);
+    env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND);
+}
+
 fn token_client(env: &Env) -> token::Client<'_> {
     let addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
     token::Client::new(env, &addr)
@@ -103,6 +229,20 @@ fn next_id(env: &Env, key: DataKey) -> u32 {
     id
 }
 
+/// Each booking's share of the organiser bond when the event fails.
+/// Bookings close at event_time, so `booked` is final by the time this is used.
+fn bond_share(e: &Event) -> i128 {
+    if e.booked == 0 {
+        0
+    } else {
+        e.bond / (e.booked as i128)
+    }
+}
+
+fn timed_out(env: &Env, e: &Event) -> bool {
+    !e.completed && env.ledger().timestamp() > e.event_time + e.dispute_window
+}
+
 #[contractimpl]
 impl EscrowContract {
     pub fn __constructor(env: Env, admin: Address, token: Address) {
@@ -110,7 +250,7 @@ impl EscrowContract {
         env.storage().instance().set(&DataKey::Token, &token);
     }
 
-    /// Organiser creates an event. Returns the event id.
+    /// Organiser creates an event and stakes a bond (can be 0).
     pub fn create_event(
         env: Env,
         organiser: Address,
@@ -118,28 +258,40 @@ impl EscrowContract {
         capacity: u32,
         event_time: u64,
         dispute_window: u64,
+        bond: i128,
     ) -> u32 {
         organiser.require_auth();
         env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
-        if price <= 0 || capacity == 0 || dispute_window == 0 {
+        if price <= 0 || capacity == 0 || dispute_window == 0 || bond < 0 {
             panic_with_error!(&env, Error::InvalidInput);
         }
         if event_time <= env.ledger().timestamp() {
             panic_with_error!(&env, Error::InvalidInput);
         }
+        if bond > 0 {
+            token_client(&env).transfer(&organiser, &env.current_contract_address(), &bond);
+        }
         let id = next_id(&env, DataKey::EventCount);
         let e = Event {
-            organiser,
+            organiser: organiser.clone(),
             price,
             capacity,
             booked: 0,
             event_time,
             dispute_window,
+            bond,
+            bond_claimed: false,
             cancelled: false,
             completed: false,
             completed_at: 0,
+            open_disputes: 0,
+            penalised: false,
         };
         save_event(&env, id, &e);
+        let mut s = load_stats(&env, &organiser);
+        s.events_created += 1;
+        save_stats(&env, &organiser, &s);
+        EventCreated { event_id: id, organiser, price, capacity, bond }.publish(&env);
         id
     }
 
@@ -164,15 +316,19 @@ impl EscrowContract {
         let booking_id = next_id(&env, DataKey::BookingCount);
         let b = Booking {
             event_id,
-            vendor,
+            owner: vendor.clone(),
             amount: e.price,
             status: BookingStatus::Held,
+            listed: false,
+            ask: 0,
         };
         save_booking(&env, booking_id, &b);
+        Booked { event_id, booking_id, owner: vendor }.publish(&env);
         booking_id
     }
 
-    /// Organiser cancels the event. Vendors then claim refunds with `refund`.
+    /// Organiser cancels. If vendors had booked, the organiser is penalised and
+    /// the bond is shared among bookings when they refund.
     pub fn cancel_event(env: Env, event_id: u32) {
         let mut e = load_event(&env, event_id);
         e.organiser.require_auth();
@@ -180,11 +336,17 @@ impl EscrowContract {
             panic_with_error!(&env, Error::AlreadyDone);
         }
         e.cancelled = true;
+        if e.booked > 0 && !e.penalised {
+            e.penalised = true;
+            let mut s = load_stats(&env, &e.organiser);
+            s.cancelled += 1;
+            save_stats(&env, &e.organiser, &s);
+        }
         save_event(&env, event_id, &e);
+        EventCancelled { event_id }.publish(&env);
     }
 
     /// Organiser confirms the event happened. Starts the dispute window.
-    /// Must be after event start and before the auto-refund deadline.
     pub fn confirm_completion(env: Env, event_id: u32) {
         let mut e = load_event(&env, event_id);
         e.organiser.require_auth();
@@ -204,16 +366,20 @@ impl EscrowContract {
         e.completed = true;
         e.completed_at = now;
         save_event(&env, event_id, &e);
+        let mut s = load_stats(&env, &e.organiser);
+        s.completed += 1;
+        save_stats(&env, &e.organiser, &s);
+        Completed { event_id }.publish(&env);
     }
 
-    /// Vendor disputes a booking during the dispute window. Funds stay locked.
+    /// Current booking owner disputes during the window. Funds stay locked.
     pub fn raise_dispute(env: Env, booking_id: u32) {
         let mut b = load_booking(&env, booking_id);
-        b.vendor.require_auth();
+        b.owner.require_auth();
         if b.status != BookingStatus::Held {
             panic_with_error!(&env, Error::WrongStatus);
         }
-        let e = load_event(&env, b.event_id);
+        let mut e = load_event(&env, b.event_id);
         if !e.completed {
             panic_with_error!(&env, Error::NotYet);
         }
@@ -221,7 +387,12 @@ impl EscrowContract {
             panic_with_error!(&env, Error::WindowClosed);
         }
         b.status = BookingStatus::Disputed;
+        b.listed = false;
+        b.ask = 0;
+        e.open_disputes += 1;
+        save_event(&env, b.event_id, &e);
         save_booking(&env, booking_id, &b);
+        Disputed { booking_id }.publish(&env);
     }
 
     /// Anyone can trigger payout to the organiser once the window has passed
@@ -240,28 +411,41 @@ impl EscrowContract {
         }
         token_client(&env).transfer(&env.current_contract_address(), &e.organiser, &b.amount);
         b.status = BookingStatus::Released;
+        b.listed = false;
+        b.ask = 0;
         save_booking(&env, booking_id, &b);
+        Released { booking_id }.publish(&env);
     }
 
-    /// Refund to the vendor if the event was cancelled, or if the organiser
-    /// never confirmed completion by the deadline.
+    /// Refund when the event was cancelled or the organiser never confirmed.
+    /// The owner receives the booth price plus an equal share of the bond.
     pub fn refund(env: Env, booking_id: u32) {
         let mut b = load_booking(&env, booking_id);
         if b.status != BookingStatus::Held {
             panic_with_error!(&env, Error::WrongStatus);
         }
-        let e = load_event(&env, b.event_id);
-        let timed_out = !e.completed
-            && env.ledger().timestamp() > e.event_time + e.dispute_window;
-        if !(e.cancelled || timed_out) {
+        let mut e = load_event(&env, b.event_id);
+        let to = timed_out(&env, &e);
+        if !(e.cancelled || to) {
             panic_with_error!(&env, Error::NotYet);
         }
-        token_client(&env).transfer(&env.current_contract_address(), &b.vendor, &b.amount);
+        if to && !e.penalised {
+            e.penalised = true;
+            save_event(&env, b.event_id, &e);
+            let mut s = load_stats(&env, &e.organiser);
+            s.cancelled += 1;
+            save_stats(&env, &e.organiser, &s);
+        }
+        let payout = b.amount + bond_share(&e);
+        token_client(&env).transfer(&env.current_contract_address(), &b.owner, &payout);
         b.status = BookingStatus::Refunded;
+        b.listed = false;
+        b.ask = 0;
         save_booking(&env, booking_id, &b);
+        Refunded { booking_id, amount: payout }.publish(&env);
     }
 
-    /// Admin settles a disputed booking, paying either the organiser or the vendor.
+    /// Admin settles a disputed booking.
     pub fn resolve(env: Env, booking_id: u32, pay_organiser: bool) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         admin.require_auth();
@@ -269,17 +453,122 @@ impl EscrowContract {
         if b.status != BookingStatus::Disputed {
             panic_with_error!(&env, Error::WrongStatus);
         }
-        let e = load_event(&env, b.event_id);
+        let mut e = load_event(&env, b.event_id);
         let contract = env.current_contract_address();
         if pay_organiser {
             token_client(&env).transfer(&contract, &e.organiser, &b.amount);
             b.status = BookingStatus::Released;
         } else {
-            token_client(&env).transfer(&contract, &b.vendor, &b.amount);
+            token_client(&env).transfer(&contract, &b.owner, &b.amount);
             b.status = BookingStatus::Refunded;
+            let mut s = load_stats(&env, &e.organiser);
+            s.lost_disputes += 1;
+            save_stats(&env, &e.organiser, &s);
         }
+        e.open_disputes -= 1;
+        save_event(&env, b.event_id, &e);
         save_booking(&env, booking_id, &b);
+        Resolved { booking_id, paid_organiser: pay_organiser }.publish(&env);
     }
+
+    /// Organiser takes their bond back after a clean event, or if nobody booked.
+    pub fn reclaim_bond(env: Env, event_id: u32) {
+        let mut e = load_event(&env, event_id);
+        e.organiser.require_auth();
+        if e.bond <= 0 || e.bond_claimed {
+            panic_with_error!(&env, Error::NothingToClaim);
+        }
+        let now = env.ledger().timestamp();
+        let ok = if e.completed {
+            now >= e.completed_at + e.dispute_window && e.open_disputes == 0
+        } else if e.cancelled || timed_out(&env, &e) {
+            e.booked == 0
+        } else {
+            false
+        };
+        if !ok {
+            panic_with_error!(&env, Error::NotYet);
+        }
+        token_client(&env).transfer(&env.current_contract_address(), &e.organiser, &e.bond);
+        e.bond_claimed = true;
+        save_event(&env, event_id, &e);
+        BondReclaimed { event_id, amount: e.bond }.publish(&env);
+    }
+
+    // ---- tradeable bookings ----
+
+    /// Owner lists a held booking for resale. Price is capped at 150% of face value.
+    pub fn list_booking(env: Env, booking_id: u32, ask: i128) {
+        let mut b = load_booking(&env, booking_id);
+        b.owner.require_auth();
+        if b.status != BookingStatus::Held {
+            panic_with_error!(&env, Error::WrongStatus);
+        }
+        let e = load_event(&env, b.event_id);
+        if e.cancelled {
+            panic_with_error!(&env, Error::EventCancelled);
+        }
+        if env.ledger().timestamp() >= e.event_time {
+            panic_with_error!(&env, Error::WindowClosed);
+        }
+        if ask <= 0 || ask > b.amount * MAX_RESALE_BPS / BPS {
+            panic_with_error!(&env, Error::InvalidInput);
+        }
+        b.listed = true;
+        b.ask = ask;
+        save_booking(&env, booking_id, &b);
+        Listed { booking_id, ask }.publish(&env);
+    }
+
+    pub fn delist_booking(env: Env, booking_id: u32) {
+        let mut b = load_booking(&env, booking_id);
+        b.owner.require_auth();
+        if !b.listed {
+            panic_with_error!(&env, Error::NotListed);
+        }
+        b.listed = false;
+        b.ask = 0;
+        save_booking(&env, booking_id, &b);
+        Delisted { booking_id }.publish(&env);
+    }
+
+    /// Buy a listed booking. Escrowed funds stay put; only ownership moves.
+    /// The buyer pays the seller, minus a 5% royalty to the organiser.
+    pub fn buy_booking(env: Env, buyer: Address, booking_id: u32, max_price: i128) {
+        buyer.require_auth();
+        let mut b = load_booking(&env, booking_id);
+        if b.status != BookingStatus::Held || !b.listed {
+            panic_with_error!(&env, Error::NotListed);
+        }
+        if b.ask > max_price {
+            panic_with_error!(&env, Error::PriceChanged);
+        }
+        if buyer == b.owner {
+            panic_with_error!(&env, Error::InvalidInput);
+        }
+        let e = load_event(&env, b.event_id);
+        if e.cancelled {
+            panic_with_error!(&env, Error::EventCancelled);
+        }
+        if env.ledger().timestamp() >= e.event_time {
+            panic_with_error!(&env, Error::WindowClosed);
+        }
+        let price = b.ask;
+        let royalty = price * ROYALTY_BPS / BPS;
+        let tc = token_client(&env);
+        if royalty > 0 {
+            tc.transfer(&buyer, &e.organiser, &royalty);
+        }
+        tc.transfer(&buyer, &b.owner, &(price - royalty));
+        let seller = b.owner.clone();
+        b.owner = buyer.clone();
+        b.listed = false;
+        b.ask = 0;
+        save_booking(&env, booking_id, &b);
+        Sold { booking_id, seller, buyer, price }.publish(&env);
+    }
+
+    // ---- views ----
 
     pub fn get_event(env: Env, event_id: u32) -> Event {
         load_event(&env, event_id)
@@ -287,6 +576,10 @@ impl EscrowContract {
 
     pub fn get_booking(env: Env, booking_id: u32) -> Booking {
         load_booking(&env, booking_id)
+    }
+
+    pub fn get_stats(env: Env, organiser: Address) -> Stats {
+        load_stats(&env, &organiser)
     }
 
     pub fn event_count(env: Env) -> u32 {
