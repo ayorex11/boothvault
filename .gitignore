@@ -1,0 +1,16 @@
+# Rust's output directory
+target
+
+# Local settings
+.soroban
+.stellar
+target/
+node_modules/
+.env
+*.wasm
+.stellar/
+target/
+node_modules/
+.env
+*.wasm
+.stellar/
