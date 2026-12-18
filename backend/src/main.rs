@@ -1,0 +1,343 @@
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
+use tower_http::cors::CorsLayer;
+use uuid::Uuid;
+
+type Err = (StatusCode, String);
+type Res<T> = Result<Json<T>, Err>;
+
+fn ise<E: std::fmt::Display>(e: E) -> Err {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+fn bad(m: &str) -> Err {
+    (StatusCode::BAD_REQUEST, m.to_string())
+}
+fn unauth() -> Err {
+    (StatusCode::UNAUTHORIZED, "unauthorized".to_string())
+}
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+// ---------- signature check (SEP-53 signMessage format) ----------
+fn verify_sig(address: &str, message: &str, sig_b64: &str) -> Result<(), String> {
+    let pk = stellar_strkey::ed25519::PublicKey::from_string(address)
+        .map_err(|_| "bad address".to_string())?;
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk.0).map_err(|e| e.to_string())?;
+    let raw = STANDARD.decode(sig_b64).map_err(|_| "bad signature encoding".to_string())?;
+    let sig = ed25519_dalek::Signature::from_slice(&raw).map_err(|e| e.to_string())?;
+    let mut h = Sha256::new();
+    h.update(b"Stellar Signed Message:\n");
+    h.update(message.as_bytes());
+    let digest = h.finalize();
+    vk.verify_strict(&digest[..], &sig)
+        .map_err(|_| "signature does not match".to_string())
+}
+
+async fn auth(h: &HeaderMap, db: &PgPool) -> Result<String, Err> {
+    let token = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(unauth)?;
+    sqlx::query_scalar::<_, String>("SELECT address FROM sessions WHERE token=$1 AND expires>$2")
+        .bind(token)
+        .bind(now())
+        .fetch_optional(db)
+        .await
+        .map_err(ise)?
+        .ok_or_else(unauth)
+}
+
+// ---------- auth routes ----------
+#[derive(Deserialize)]
+struct ChallengeReq {
+    address: String,
+}
+#[derive(Serialize)]
+struct ChallengeRes {
+    message: String,
+}
+
+async fn challenge(State(db): State<PgPool>, Json(r): Json<ChallengeReq>) -> Res<ChallengeRes> {
+    stellar_strkey::ed25519::PublicKey::from_string(&r.address).map_err(|_| bad("bad address"))?;
+    let message = format!("Sign in to BoothVault\nNonce: {}\nIssued: {}", Uuid::new_v4(), now());
+    sqlx::query(
+        "INSERT INTO challenges(address,message,expires) VALUES($1,$2,$3)
+         ON CONFLICT (address) DO UPDATE SET message=$2, expires=$3",
+    )
+    .bind(&r.address)
+    .bind(&message)
+    .bind(now() + 300)
+    .execute(&db)
+    .await
+    .map_err(ise)?;
+    Ok(Json(ChallengeRes { message }))
+}
+
+#[derive(Deserialize)]
+struct VerifyReq {
+    address: String,
+    signature: String,
+}
+#[derive(Serialize)]
+struct VerifyRes {
+    token: String,
+    address: String,
+}
+
+async fn verify(State(db): State<PgPool>, Json(r): Json<VerifyReq>) -> Res<VerifyRes> {
+    let message: String =
+        sqlx::query_scalar("SELECT message FROM challenges WHERE address=$1 AND expires>$2")
+            .bind(&r.address)
+            .bind(now())
+            .fetch_optional(&db)
+            .await
+            .map_err(ise)?
+            .ok_or_else(|| bad("no active challenge"))?;
+    verify_sig(&r.address, &message, &r.signature).map_err(|m| (StatusCode::UNAUTHORIZED, m))?;
+    sqlx::query("DELETE FROM challenges WHERE address=$1")
+        .bind(&r.address)
+        .execute(&db)
+        .await
+        .map_err(ise)?;
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO sessions(token,address,expires) VALUES($1,$2,$3)")
+        .bind(&token)
+        .bind(&r.address)
+        .bind(now() + 7 * 24 * 3600)
+        .execute(&db)
+        .await
+        .map_err(ise)?;
+    sqlx::query("INSERT INTO users(address) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(&r.address)
+        .execute(&db)
+        .await
+        .map_err(ise)?;
+    Ok(Json(VerifyRes { token, address: r.address }))
+}
+
+// ---------- profile ----------
+#[derive(Serialize, Deserialize, FromRow)]
+struct User {
+    address: String,
+    display_name: String,
+    is_vendor: bool,
+    is_organiser: bool,
+}
+
+async fn get_me(State(db): State<PgPool>, h: HeaderMap) -> Res<User> {
+    let addr = auth(&h, &db).await?;
+    let u = sqlx::query_as::<_, User>("SELECT * FROM users WHERE address=$1")
+        .bind(addr)
+        .fetch_one(&db)
+        .await
+        .map_err(ise)?;
+    Ok(Json(u))
+}
+
+#[derive(Deserialize)]
+struct UpdateMe {
+    display_name: String,
+    is_vendor: bool,
+    is_organiser: bool,
+}
+
+async fn put_me(State(db): State<PgPool>, h: HeaderMap, Json(r): Json<UpdateMe>) -> Res<User> {
+    let addr = auth(&h, &db).await?;
+    if !r.is_vendor && !r.is_organiser {
+        return Err(bad("pick at least one role"));
+    }
+    let u = sqlx::query_as::<_, User>(
+        "UPDATE users SET display_name=$2, is_vendor=$3, is_organiser=$4
+         WHERE address=$1 RETURNING *",
+    )
+    .bind(addr)
+    .bind(r.display_name)
+    .bind(r.is_vendor)
+    .bind(r.is_organiser)
+    .fetch_one(&db)
+    .await
+    .map_err(ise)?;
+    Ok(Json(u))
+}
+
+// ---------- events (metadata only; money lives on-chain) ----------
+#[derive(Serialize, Deserialize, FromRow)]
+struct EventRow {
+    on_chain_id: i32,
+    organiser: String,
+    title: String,
+    description: String,
+    location: String,
+    category: String,
+    image_url: String,
+    event_time: i64,
+}
+
+#[derive(Deserialize)]
+struct NewEvent {
+    on_chain_id: i32,
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    location: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    image_url: String,
+    event_time: i64,
+}
+
+async fn upsert_event(State(db): State<PgPool>, h: HeaderMap, Json(r): Json<NewEvent>) -> Res<EventRow> {
+    let addr = auth(&h, &db).await?;
+    if r.title.trim().is_empty() {
+        return Err(bad("title required"));
+    }
+    let row = sqlx::query_as::<_, EventRow>(
+        "INSERT INTO events(on_chain_id,organiser,title,description,location,category,image_url,event_time)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (on_chain_id) DO UPDATE SET
+           title=EXCLUDED.title, description=EXCLUDED.description, location=EXCLUDED.location,
+           category=EXCLUDED.category, image_url=EXCLUDED.image_url, event_time=EXCLUDED.event_time
+         WHERE events.organiser = EXCLUDED.organiser
+         RETURNING *",
+    )
+    .bind(r.on_chain_id)
+    .bind(addr)
+    .bind(r.title)
+    .bind(r.description)
+    .bind(r.location)
+    .bind(r.category)
+    .bind(r.image_url)
+    .bind(r.event_time)
+    .fetch_optional(&db)
+    .await
+    .map_err(ise)?
+    .ok_or((StatusCode::FORBIDDEN, "not the organiser of this event".to_string()))?;
+    Ok(Json(row))
+}
+
+async fn list_events(State(db): State<PgPool>) -> Res<Vec<EventRow>> {
+    let rows = sqlx::query_as::<_, EventRow>("SELECT * FROM events ORDER BY event_time")
+        .fetch_all(&db)
+        .await
+        .map_err(ise)?;
+    Ok(Json(rows))
+}
+
+async fn get_event(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<EventRow> {
+    let row = sqlx::query_as::<_, EventRow>("SELECT * FROM events WHERE on_chain_id=$1")
+        .bind(id)
+        .fetch_optional(&db)
+        .await
+        .map_err(ise)?
+        .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
+    Ok(Json(row))
+}
+
+// ---------- transaction history ----------
+#[derive(Serialize, Deserialize, FromRow)]
+struct TxRow {
+    tx_hash: String,
+    address: String,
+    kind: String,
+    event_id: Option<i32>,
+    booking_id: Option<i32>,
+    created: i64,
+}
+
+#[derive(Deserialize)]
+struct NewTx {
+    tx_hash: String,
+    kind: String,
+    event_id: Option<i32>,
+    booking_id: Option<i32>,
+}
+
+async fn record_tx(State(db): State<PgPool>, h: HeaderMap, Json(r): Json<NewTx>) -> Res<TxRow> {
+    let addr = auth(&h, &db).await?;
+    let row = sqlx::query_as::<_, TxRow>(
+        "INSERT INTO txs(tx_hash,address,kind,event_id,booking_id,created)
+         VALUES($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (tx_hash) DO UPDATE SET kind=txs.kind
+         RETURNING *",
+    )
+    .bind(r.tx_hash)
+    .bind(addr)
+    .bind(r.kind)
+    .bind(r.event_id)
+    .bind(r.booking_id)
+    .bind(now())
+    .fetch_one(&db)
+    .await
+    .map_err(ise)?;
+    Ok(Json(row))
+}
+
+async fn my_txs(State(db): State<PgPool>, h: HeaderMap) -> Res<Vec<TxRow>> {
+    let addr = auth(&h, &db).await?;
+    let rows = sqlx::query_as::<_, TxRow>("SELECT * FROM txs WHERE address=$1 ORDER BY created DESC")
+        .bind(addr)
+        .fetch_all(&db)
+        .await
+        .map_err(ise)?;
+    Ok(Json(rows))
+}
+
+async fn events_txs(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<Vec<TxRow>> {
+    let rows = sqlx::query_as::<_, TxRow>("SELECT * FROM txs WHERE event_id=$1 ORDER BY created DESC")
+        .bind(id)
+        .fetch_all(&db)
+        .await
+        .map_err(ise)?;
+    Ok(Json(rows))
+}
+
+async fn health() -> &'static str {
+    "ok"
+}
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL not set");
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("cannot connect to Postgres");
+    sqlx::raw_sql(include_str!("../schema.sql"))
+        .execute(&pool)
+        .await
+        .expect("schema failed");
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/auth/challenge", post(challenge))
+        .route("/auth/verify", post(verify))
+        .route("/me", get(get_me).put(put_me))
+        .route("/me/tx", get(my_txs))
+        .route("/events", get(list_events).post(upsert_event))
+        .route("/events/{id}", get(get_event))
+        .route("/events/{id}/tx", get(events_txs))
+        .route("/tx", post(record_tx))
+        .layer(CorsLayer::permissive())
+        .with_state(pool);
+
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    println!("backend listening on :3000");
+    axum::serve(listener, app).await.unwrap();
+}
