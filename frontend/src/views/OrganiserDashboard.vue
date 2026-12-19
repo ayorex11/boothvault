@@ -1,389 +1,238 @@
-<!-- Ported from Stitch: boothvault_organiser_dashboard -->
+<script setup>
+import { ref, computed, watch, onMounted } from 'vue'
+import AppHeader from '../components/AppHeader.vue'
+import AppFooter from '../components/AppFooter.vue'
+import StatCard from '../components/StatCard.vue'
+import StatusPill from '../components/StatusPill.vue'
+import ModalShell from '../components/ModalShell.vue'
+import { wallet, connect } from '../wallet'
+import * as chain from '../chain'
+import { loadEvents, loadBookings, tierOf } from '../events'
+import { act } from '../actions'
+import { money, explainError } from '../chainutil'
+import { useNow } from '../useNow'
+
+const now = useNow()
+const events = ref([])
+const bookings = ref([])
+const stats = ref({ completed: 0, cancelled: 0, lostDisputes: 0, eventsCreated: 0 })
+const loading = ref(false)
+const loadError = ref('')
+const busy = ref(false)
+const cancelFor = ref(null)
+
+async function load() {
+  if (!wallet.address) return
+  loading.value = true
+  loadError.value = ''
+  try {
+    const evs = await loadEvents()
+    const [bks, st] = await Promise.all([loadBookings(evs), chain.getStats(wallet.address)])
+    events.value = evs
+    bookings.value = bks
+    stats.value = st
+  } catch (e) {
+    loadError.value = explainError(e)
+  } finally {
+    loading.value = false
+  }
+}
+onMounted(load)
+watch(() => wallet.address, load)
+
+const mine = computed(() => events.value.filter((e) => e.organiser === wallet.address).sort((a, b) => b.id - a.id))
+const myBookings = computed(() => bookings.value.filter((b) => mine.value.some((e) => e.id === b.eventId)))
+const sum = (list) => list.reduce((t, b) => t + b.amount, 0n)
+const held = computed(() => myBookings.value.filter((b) => ['Held', 'Disputed'].includes(b.status)))
+const released = computed(() => myBookings.value.filter((b) => b.status === 'Released'))
+const windowEnd = (e) => e.completedAt + e.windowSecs
+const active = computed(() => mine.value.filter((e) => !e.cancelled && (!e.completed || now.value < windowEnd(e))))
+const awaiting = computed(() => active.value.filter((e) => !e.completed && now.value >= e.eventTime))
+const stakedEvents = computed(() => mine.value.filter((e) => e.bond > 0n && !e.bondClaimed && !(e.cancelled && e.booked > 0)))
+const stakedTotal = computed(() => stakedEvents.value.reduce((t, e) => t + e.bond, 0n))
+
+const tier = computed(() => tierOf(stats.value))
+const tierHint = computed(() => {
+  const s = stats.value
+  if (s.cancelled || s.lostDisputes) return 'A cancellation or a lost dispute is on your record. Complete events cleanly to rebuild trust.'
+  if (s.completed >= 3) return 'You have reached the top tier. Keep completing events without cancellations.'
+  const n = 3 - s.completed
+  return `Complete ${n} more event${n === 1 ? '' : 's'} without cancellations or lost disputes to reach Verified.`
+})
+
+const heldFor = (e) => bookings.value.filter((b) => b.eventId === e.id && ['Held', 'Disputed'].includes(b.status))
+const timedOut = (e) => !e.completed && now.value > e.eventTime + e.windowSecs
+
+function rowStatus(e) {
+  if (e.cancelled) return ['cancelled', 'Cancelled']
+  if (e.completed) return now.value < windowEnd(e) ? ['held', 'Dispute window'] : ['released', 'Completed']
+  if (timedOut(e)) return ['disputed', 'Missed deadline']
+  if (now.value >= e.eventTime) return ['disputed', 'Awaiting confirmation']
+  return ['held', 'Upcoming']
+}
+function bondText(e) {
+  if (e.bond === 0n) return 'No bond'
+  if (e.bondClaimed) return 'Returned'
+  if ((e.cancelled || timedOut(e)) && e.booked > 0) return 'Paid to vendors'
+  return `Staked (${money(e.bond)})`
+}
+function can(e) {
+  const passed = e.completed && now.value >= windowEnd(e)
+  return {
+    confirm: !e.cancelled && !e.completed && now.value >= e.eventTime && now.value <= e.eventTime + e.windowSecs,
+    cancel: !e.cancelled && !e.completed,
+    release: passed ? bookings.value.filter((b) => b.eventId === e.id && b.status === 'Held').length : 0,
+    reclaim: e.bond > 0n && !e.bondClaimed && ((passed && e.openDisputes === 0) || ((e.cancelled || timedOut(e)) && e.booked === 0)),
+  }
+}
+
+async function run(fn, meta) {
+  busy.value = true
+  const r = await act(fn, meta)
+  busy.value = false
+  if (r) await load()
+  return r
+}
+const doConfirm = (e) => run(() => chain.confirmCompletion(wallet.address, e.id), { kind: 'confirm_completion', eventId: e.id, ok: 'Event confirmed. The dispute window is now open.' })
+const doReclaim = (e) => run(() => chain.reclaimBond(wallet.address, e.id), { kind: 'reclaim_bond', eventId: e.id, ok: 'Bond returned to your wallet.' })
+async function doCancel() {
+  const e = cancelFor.value
+  if (await run(() => chain.cancelEvent(wallet.address, e.id), { kind: 'cancel_event', eventId: e.id, ok: 'Event cancelled. Vendors can now claim refunds and your bond.' })) cancelFor.value = null
+}
+async function doRelease(e) {
+  const list = bookings.value.filter((b) => b.eventId === e.id && b.status === 'Held')
+  busy.value = true
+  for (const [i, b] of list.entries()) {
+    const r = await act(() => chain.release(wallet.address, b.id), { kind: 'release', eventId: e.id, bookingId: b.id, ok: `Released payment ${i + 1} of ${list.length}.` })
+    if (!r) break
+  }
+  busy.value = false
+  await load()
+}
+
+const btn2 = 'px-gutter-lg py-2.5 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-lg hover:bg-light-surface-container-low cursor-pointer'
+const btnDanger = 'px-gutter-lg py-2.5 rounded bg-status-cancelled-text text-on-accent font-label text-label-lg hover:opacity-90 cursor-pointer disabled:opacity-50'
+const rowPrimary = 'px-3 py-1.5 rounded bg-accent text-on-accent font-label text-label-md hover:bg-light-secondary transition-colors duration-state-change cursor-pointer disabled:opacity-50'
+const rowGhost = 'px-3 py-1.5 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-md hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer disabled:opacity-50'
+</script>
+
 <template>
-<div class="min-h-screen flex flex-col">
-
-    <!-- Top Navigation Bar (Shared App Shell) -->
+  <div class="min-h-screen flex flex-col bg-light-surface text-light-on-surface font-body">
     <AppHeader />
-
-    <main id="top" class="flex-1 max-w-7xl w-full mx-auto px-5 md:px-page-x py-section-sm md:py-12 flex flex-col gap-gutter-xl">
-
-      <!-- Page Header -->
-      <section aria-labelledby="organiser-heading" class="flex flex-col gap-gutter-lg">
+    <main class="flex-1 max-w-7xl w-full mx-auto px-5 md:px-page-x py-section-sm md:py-12 flex flex-col gap-gutter-xl">
+      <section class="flex flex-col gap-gutter-lg">
         <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-gutter-md">
           <div class="flex flex-col gap-gutter-xs">
-            <h1 id="organiser-heading" data-design-text-token="headline-lg" class="font-headline text-headline-lg-mobile md:text-headline-lg text-light-primary text-balance">Organiser dashboard</h1>
-            <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant max-w-prose">Manage your market events, track vendor escrow balances, and release or reclaim your staked bonds.</p>
+            <h1 class="font-headline text-headline-lg-mobile md:text-headline-lg text-light-primary text-balance">Organiser dashboard</h1>
+            <p class="font-body text-body-md text-light-on-surface-variant max-w-prose">Manage your market events, track vendor escrow balances, and release or reclaim your staked bonds.</p>
           </div>
           <router-link to="/organiser/new" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-2.5 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary transition-colors duration-state-change shrink-0 cursor-pointer">
             <span class="material-symbols-outlined text-title-md" aria-hidden="true">add</span>
-            <span data-design-text-token="label-lg">Create event</span>
+            <span>Create event</span>
           </router-link>
         </div>
-
-        <!-- 4 Summary Cards -->
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-gutter-md">
-          <!-- Card 1: Active events -->
-          <div class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg shadow-[0_4px_16px_-4px_rgba(0,17,42,0.04)] flex flex-col gap-gutter-xs">
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Active events</span>
-              <span class="material-symbols-outlined text-title-lg text-light-primary" aria-hidden="true">event</span>
-            </div>
-            <span data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary tabular-nums">3</span>
-            <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">2 upcoming · 1 ready to confirm</span>
-          </div>
-
-          <!-- Card 2: Vendor payments held in escrow -->
-          <div class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg shadow-[0_4px_16px_-4px_rgba(0,17,42,0.04)] flex flex-col gap-gutter-xs">
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Vendor payments held</span>
-              <span class="material-symbols-outlined text-title-lg text-status-held-text" aria-hidden="true">lock</span>
-            </div>
-            <span data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary tabular-nums">2,840.00 USDC</span>
-            <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Across 24 booked booths</span>
-          </div>
-
-          <!-- Card 3: Released funds -->
-          <div class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg shadow-[0_4px_16px_-4px_rgba(0,17,42,0.04)] flex flex-col gap-gutter-xs">
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Released funds</span>
-              <span class="material-symbols-outlined text-title-lg text-status-released-text" aria-hidden="true">check_circle</span>
-            </div>
-            <span data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary tabular-nums">4,120.00 USDC</span>
-            <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">From 18 completed markets</span>
-          </div>
-
-          <!-- Card 4: Bond staked -->
-          <div class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg shadow-[0_4px_16px_-4px_rgba(0,17,42,0.04)] flex flex-col gap-gutter-xs">
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Bond staked</span>
-              <span class="material-symbols-outlined text-title-lg text-accent" aria-hidden="true">shield</span>
-            </div>
-            <span data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary tabular-nums">750.00 USDC</span>
-            <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">250.00 USDC per active event</span>
-          </div>
+          <StatCard label="Active events" icon="event" :value="String(active.length)" :sub="`${active.length - awaiting.length} upcoming · ${awaiting.length} awaiting confirmation`" />
+          <StatCard label="Vendor payments held" icon="lock" icon-class="text-status-held-text" :value="money(sum(held))" :sub="`Across ${held.length} booked booth${held.length === 1 ? '' : 's'}`" />
+          <StatCard label="Released funds" icon="check_circle" icon-class="text-status-released-text" :value="money(sum(released))" :sub="`From ${released.length} released booking${released.length === 1 ? '' : 's'}`" />
+          <StatCard label="Bond staked" icon="shield" icon-class="text-accent" :value="money(stakedTotal)" :sub="`Across ${stakedEvents.length} event${stakedEvents.length === 1 ? '' : 's'}`" />
         </div>
       </section>
 
-      <!-- Trust Score Panel -->
-      <section aria-labelledby="trust-score-heading" class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] flex flex-col lg:flex-row lg:items-center justify-between gap-gutter-lg">
-        <div class="flex flex-col gap-gutter-sm">
-          <div class="flex flex-wrap items-center gap-gutter-sm">
-            <h2 id="trust-score-heading" data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary">Organiser trust score</h2>
-            <!-- COMPONENT: badge-trust-trusted -->
-            <span data-component-id="badge-trust-trusted" data-component-type="badge" data-component-variant="trust" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-released-bg text-status-released-text">
-              <span class="material-symbols-outlined text-body-md" aria-hidden="true">shield</span>
-              <span data-design-text-token="label-md" class="font-label text-label-md">Trusted</span>
-            </span>
+      <div v-if="!wallet.address" class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-xl text-center flex flex-col items-center gap-gutter-md">
+        <span class="material-symbols-outlined text-headline-lg text-light-on-surface-variant" aria-hidden="true">account_balance_wallet</span>
+        <h2 class="font-headline text-title-lg text-light-primary">Connect your wallet</h2>
+        <p class="font-body text-body-md text-light-on-surface-variant">Your events and escrow balances are read from the blockchain using your wallet address.</p>
+        <button type="button" class="px-gutter-lg py-2.5 rounded bg-accent text-on-accent font-label text-label-lg cursor-pointer" @click="connect">Connect wallet</button>
+      </div>
+      <p v-else-if="loading && !events.length" class="py-12 text-center font-body text-body-md text-light-on-surface-variant">Loading your events from Stellar...</p>
+      <div v-else-if="loadError" class="bg-light-error-container text-light-on-error-container rounded-lg p-gutter-lg">{{ loadError }}</div>
+
+      <template v-else>
+        <section class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] flex flex-col lg:flex-row lg:items-center justify-between gap-gutter-lg">
+          <div class="flex flex-col gap-gutter-sm">
+            <div class="flex flex-wrap items-center gap-gutter-sm">
+              <h2 class="font-headline text-title-lg text-light-primary">Organiser trust score</h2>
+              <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-light-surface-container-low" :class="tier.cls">
+                <span class="material-symbols-outlined text-body-md" aria-hidden="true">{{ tier.icon }}</span>
+                <span class="font-label text-label-md">{{ tier.label }}</span>
+              </span>
+            </div>
+            <p class="font-body text-body-md text-light-on-surface-variant max-w-2xl">{{ tierHint }}</p>
           </div>
-          <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant max-w-2xl">
-            Complete 2 more markets without cancellations or lost disputes to reach Verified tier and unlock lower bond requirements.
-          </p>
-        </div>
-
-        <div class="grid grid-cols-3 gap-gutter-md sm:gap-gutter-xl shrink-0 pt-gutter-sm lg:pt-0 border-t lg:border-t-0 lg:border-l border-light-outline-variant/50 lg:pl-gutter-xl">
-          <div class="flex flex-col gap-0.5">
-            <span data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary tabular-nums">18</span>
-            <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Completed</span>
+          <div class="grid grid-cols-3 gap-gutter-md sm:gap-gutter-xl shrink-0 pt-gutter-sm lg:pt-0 border-t lg:border-t-0 lg:border-l border-light-outline-variant/50 lg:pl-gutter-xl">
+            <div class="flex flex-col gap-0.5"><span class="font-headline text-headline-md text-light-primary tabular-nums">{{ stats.completed }}</span><span class="font-body text-body-sm text-light-on-surface-variant">Completed</span></div>
+            <div class="flex flex-col gap-0.5"><span class="font-headline text-headline-md text-light-primary tabular-nums">{{ stats.cancelled }}</span><span class="font-body text-body-sm text-light-on-surface-variant">Cancelled</span></div>
+            <div class="flex flex-col gap-0.5"><span class="font-headline text-headline-md text-light-primary tabular-nums">{{ stats.lostDisputes }}</span><span class="font-body text-body-sm text-light-on-surface-variant">Disputes lost</span></div>
           </div>
-          <div class="flex flex-col gap-0.5">
-            <span data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary tabular-nums">0</span>
-            <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Cancellations</span>
+        </section>
+
+        <section class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] overflow-hidden">
+          <div class="px-gutter-lg py-gutter-md flex items-center justify-between border-b border-light-outline-variant/60">
+            <h2 class="font-headline text-title-lg text-light-primary">Your events</h2>
+            <span class="font-label text-label-md text-light-on-surface-variant">{{ mine.length }} total</span>
           </div>
-          <div class="flex flex-col gap-0.5">
-            <span data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary tabular-nums">0</span>
-            <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Disputes lost</span>
+          <div v-if="!mine.length" class="p-gutter-xl text-center flex flex-col items-center gap-gutter-md">
+            <span class="material-symbols-outlined text-headline-lg text-light-on-surface-variant" aria-hidden="true">event</span>
+            <p class="font-body text-body-md text-light-on-surface-variant">You have not created any events yet.</p>
+            <router-link to="/organiser/new" class="px-gutter-lg py-2.5 rounded bg-accent text-on-accent font-label text-label-lg">Create your first event</router-link>
           </div>
-        </div>
-      </section>
-
-      <!-- Organiser Events Table -->
-      <section aria-labelledby="events-table-heading" class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] overflow-hidden flex flex-col">
-        <div class="p-gutter-lg md:p-gutter-xl border-b border-light-outline-variant/50 flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-sm">
-          <div class="flex flex-col gap-0.5">
-            <h2 id="events-table-heading" data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary">Your events</h2>
-            <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Confirm completion after an event ends to start the dispute window and unlock your bond.</p>
+          <div v-else class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+              <thead>
+                <tr class="bg-light-surface-container-low border-b border-light-outline-variant/60">
+                  <th scope="col" class="px-gutter-lg py-3.5 font-label text-label-md text-light-on-surface-variant">Event</th>
+                  <th scope="col" class="px-gutter-md py-3.5 font-label text-label-md text-light-on-surface-variant">Date</th>
+                  <th scope="col" class="px-gutter-md py-3.5 font-label text-label-md text-light-on-surface-variant">Booths sold</th>
+                  <th scope="col" class="px-gutter-md py-3.5 font-label text-label-md text-light-on-surface-variant">Escrow held</th>
+                  <th scope="col" class="px-gutter-md py-3.5 font-label text-label-md text-light-on-surface-variant">Bond status</th>
+                  <th scope="col" class="px-gutter-md py-3.5 font-label text-label-md text-light-on-surface-variant">Status</th>
+                  <th scope="col" class="px-gutter-lg py-3.5 text-right font-label text-label-md text-light-on-surface-variant">Actions</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-light-outline-variant/40">
+                <tr v-for="e in mine" :key="e.id" class="hover:bg-light-surface-container-low/50 transition-colors duration-state-change">
+                  <td class="px-gutter-lg py-gutter-md">
+                    <div class="flex flex-col gap-0.5">
+                      <router-link :to="'/events/' + e.id" class="font-headline text-title-md text-light-primary hover:underline">{{ e.title }}</router-link>
+                      <span class="font-body text-body-sm text-light-on-surface-variant">{{ e.location || 'No location set' }}</span>
+                    </div>
+                  </td>
+                  <td class="px-gutter-md py-gutter-md whitespace-nowrap font-body text-body-sm">{{ e.dateShort }}<br><span class="text-light-on-surface-variant">{{ e.timeStr }}</span></td>
+                  <td class="px-gutter-md py-gutter-md whitespace-nowrap font-body text-body-sm tabular-nums">{{ e.booked }} / {{ e.capacity }}</td>
+                  <td class="px-gutter-md py-gutter-md whitespace-nowrap font-label text-label-lg text-light-primary tabular-nums">{{ money(heldFor(e).reduce((t, b) => t + b.amount, 0n)) }}</td>
+                  <td class="px-gutter-md py-gutter-md whitespace-nowrap font-body text-body-sm text-light-on-surface-variant tabular-nums">{{ bondText(e) }}</td>
+                  <td class="px-gutter-md py-gutter-md whitespace-nowrap"><StatusPill :kind="rowStatus(e)[0]" :label="rowStatus(e)[1]" /></td>
+                  <td class="px-gutter-lg py-gutter-md whitespace-nowrap text-right">
+                    <div class="inline-flex flex-wrap items-center justify-end gap-gutter-sm">
+                      <button v-if="can(e).confirm" type="button" :class="rowPrimary" :disabled="busy" @click="doConfirm(e)">Confirm completion</button>
+                      <button v-if="can(e).release" type="button" :class="rowPrimary" :disabled="busy" @click="doRelease(e)">Release {{ can(e).release }} payment{{ can(e).release === 1 ? '' : 's' }}</button>
+                      <button v-if="can(e).reclaim" type="button" :class="rowPrimary" :disabled="busy" @click="doReclaim(e)">Reclaim bond</button>
+                      <button v-if="can(e).cancel" type="button" :class="rowGhost" class="!text-status-cancelled-text" :disabled="busy" @click="cancelFor = e">Cancel event</button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-          <a href="#tx-organiser" data-component-id="chip-stellar-verified" data-component-type="chip" data-component-variant="assist" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-light-surface-container-low border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change w-fit">
-            <span class="material-symbols-outlined text-body-md text-status-released-text" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">check_circle</span>
-            <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary">Verified on Stellar</span>
-            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">8a4c...91d2</span>
-            <span class="material-symbols-outlined text-body-sm text-light-on-surface-variant" aria-hidden="true">open_in_new</span>
-          </a>
-        </div>
-
-        <div class="overflow-x-auto">
-          <table class="w-full text-left border-collapse">
-            <thead>
-              <tr class="bg-light-surface-container-low border-b border-light-outline-variant/60">
-                <th scope="col" class="px-gutter-lg py-3.5"><span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Event</span></th>
-                <th scope="col" class="px-gutter-md py-3.5"><span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Date</span></th>
-                <th scope="col" class="px-gutter-md py-3.5"><span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Booths sold</span></th>
-                <th scope="col" class="px-gutter-md py-3.5"><span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Escrow held</span></th>
-                <th scope="col" class="px-gutter-md py-3.5"><span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Bond status</span></th>
-                <th scope="col" class="px-gutter-md py-3.5"><span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Status</span></th>
-                <th scope="col" class="px-gutter-lg py-3.5 text-right"><span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Actions</span></th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-light-outline-variant/40">
-
-              <!-- Row 1: Ended, ready to confirm completion -->
-              <tr class="hover:bg-light-surface-container-low/50 transition-colors duration-state-change">
-                <td class="px-gutter-lg py-gutter-md">
-                  <div class="flex flex-col gap-0.5">
-                    <span data-design-text-token="title-md" class="font-headline text-title-md text-light-primary">Fremont Vintage &amp; Vinyl</span>
-                    <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Fremont Sunday Lot</span>
-                  </div>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface">Nov 7, 2026</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface tabular-nums">10 / 10</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary tabular-nums">950.00 USDC</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant tabular-nums">Staked (250.00 USDC)</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-component-id="badge-status-held" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-held-bg text-status-held-text font-label text-label-md">
-                    <span class="w-1.5 h-1.5 rounded-full bg-status-held-text" aria-hidden="true"></span>
-                    <span data-design-text-token="label-md">Held</span>
-                  </span>
-                </td>
-                <td class="px-gutter-lg py-gutter-md whitespace-nowrap text-right">
-                  <div class="inline-flex items-center justify-end gap-gutter-sm">
-                    <button type="button" onclick="confirmEvent(this)" class="px-3 py-1.5 rounded bg-accent text-on-accent font-label text-label-md hover:bg-light-secondary transition-colors duration-state-change cursor-pointer">
-                      <span data-design-text-token="label-md">Confirm completion</span>
-                    </button>
-                    <button type="button" onclick="openCancelDialog(&#39;Fremont Vintage &amp; Vinyl&#39;, &#39;10 booths&#39;, &#39;950.00 USDC&#39;, &#39;250.00 USDC&#39;, &#39;25.00 USDC&#39;)" class="px-3 py-1.5 rounded bg-light-surface-container-lowest text-status-cancelled-text border border-light-outline-variant font-label text-label-md hover:bg-status-cancelled-bg/50 transition-colors duration-state-change cursor-pointer">
-                      <span data-design-text-token="label-md">Cancel event</span>
-                    </button>
-                  </div>
-                </td>
-              </tr>
-
-              <!-- Row 2: Upcoming, Confirm completion disabled -->
-              <tr class="hover:bg-light-surface-container-low/50 transition-colors duration-state-change">
-                <td class="px-gutter-lg py-gutter-md">
-                  <div class="flex flex-col gap-0.5">
-                    <span data-design-text-token="title-md" class="font-headline text-title-md text-light-primary">Ballard Makers Market</span>
-                    <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Ballard Commons</span>
-                  </div>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface">Nov 22, 2026</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface tabular-nums">8 / 12</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary tabular-nums">1,120.00 USDC</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant tabular-nums">Staked (250.00 USDC)</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-component-id="badge-status-held" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-held-bg text-status-held-text font-label text-label-md">
-                    <span class="w-1.5 h-1.5 rounded-full bg-status-held-text" aria-hidden="true"></span>
-                    <span data-design-text-token="label-md">Held</span>
-                  </span>
-                </td>
-                <td class="px-gutter-lg py-gutter-md whitespace-nowrap text-right">
-                  <div class="inline-flex items-center justify-end gap-gutter-sm">
-                    <button type="button" disabled title="Enabled after event date (Nov 22, 2026)" class="px-3 py-1.5 rounded bg-light-surface-container text-light-on-surface-variant border border-light-outline-variant/60 font-label text-label-md opacity-60 cursor-not-allowed">
-                      <span data-design-text-token="label-md">Confirm completion</span>
-                    </button>
-                    <button type="button" onclick="openCancelDialog(&#39;Ballard Makers Market&#39;, &#39;8 booths&#39;, &#39;1,120.00 USDC&#39;, &#39;250.00 USDC&#39;, &#39;31.25 USDC&#39;)" class="px-3 py-1.5 rounded bg-light-surface-container-lowest text-status-cancelled-text border border-light-outline-variant font-label text-label-md hover:bg-status-cancelled-bg/50 transition-colors duration-state-change cursor-pointer">
-                      <span data-design-text-token="label-md">Cancel event</span>
-                    </button>
-                  </div>
-                </td>
-              </tr>
-
-              <!-- Row 3: Upcoming, Confirm completion disabled -->
-              <tr class="hover:bg-light-surface-container-low/50 transition-colors duration-state-change">
-                <td class="px-gutter-lg py-gutter-md">
-                  <div class="flex flex-col gap-0.5">
-                    <span data-design-text-token="title-md" class="font-headline text-title-md text-light-primary">Capitol Hill Holiday Pop-Up</span>
-                    <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Cal Anderson Pavilion</span>
-                  </div>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface">Dec 6, 2026</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface tabular-nums">6 / 15</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary tabular-nums">770.00 USDC</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant tabular-nums">Staked (250.00 USDC)</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-component-id="badge-status-held" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-held-bg text-status-held-text font-label text-label-md">
-                    <span class="w-1.5 h-1.5 rounded-full bg-status-held-text" aria-hidden="true"></span>
-                    <span data-design-text-token="label-md">Held</span>
-                  </span>
-                </td>
-                <td class="px-gutter-lg py-gutter-md whitespace-nowrap text-right">
-                  <div class="inline-flex items-center justify-end gap-gutter-sm">
-                    <button type="button" disabled title="Enabled after event date (Dec 6, 2026)" class="px-3 py-1.5 rounded bg-light-surface-container text-light-on-surface-variant border border-light-outline-variant/60 font-label text-label-md opacity-60 cursor-not-allowed">
-                      <span data-design-text-token="label-md">Confirm completion</span>
-                    </button>
-                    <button type="button" onclick="openCancelDialog(&#39;Capitol Hill Holiday Pop-Up&#39;, &#39;6 booths&#39;, &#39;770.00 USDC&#39;, &#39;250.00 USDC&#39;, &#39;41.67 USDC&#39;)" class="px-3 py-1.5 rounded bg-light-surface-container-lowest text-status-cancelled-text border border-light-outline-variant font-label text-label-md hover:bg-status-cancelled-bg/50 transition-colors duration-state-change cursor-pointer">
-                      <span data-design-text-token="label-md">Cancel event</span>
-                    </button>
-                  </div>
-                </td>
-              </tr>
-
-              <!-- Row 4: Completed, Reclaim bond enabled -->
-              <tr class="hover:bg-light-surface-container-low/50 transition-colors duration-state-change">
-                <td class="px-gutter-lg py-gutter-md">
-                  <div class="flex flex-col gap-0.5">
-                    <span data-design-text-token="title-md" class="font-headline text-title-md text-light-primary">Green Lake Harvest Fair</span>
-                    <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Green Lake Plaza</span>
-                  </div>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface">Oct 18, 2026</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface tabular-nums">14 / 14</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface-variant tabular-nums">0.00 USDC</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-status-released-text tabular-nums">Ready (250.00 USDC)</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-component-id="badge-status-released" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-released-bg text-status-released-text font-label text-label-md">
-                    <span class="w-1.5 h-1.5 rounded-full bg-status-released-text" aria-hidden="true"></span>
-                    <span data-design-text-token="label-md">Released</span>
-                  </span>
-                </td>
-                <td class="px-gutter-lg py-gutter-md whitespace-nowrap text-right">
-                  <button type="button" onclick="reclaimBond(this)" class="px-3 py-1.5 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-md hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer">
-                    <span data-design-text-token="label-md">Reclaim bond</span>
-                  </button>
-                </td>
-              </tr>
-
-              <!-- Row 5: Cancelled -->
-              <tr class="hover:bg-light-surface-container-low/50 transition-colors duration-state-change">
-                <td class="px-gutter-lg py-gutter-md">
-                  <div class="flex flex-col gap-0.5">
-                    <span data-design-text-token="title-md" class="font-headline text-title-md text-light-primary">Eastside Street Food Fair</span>
-                    <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Bellevue Civic Plaza</span>
-                  </div>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface">Oct 24, 2026</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface tabular-nums">8 / 10</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface-variant tabular-nums">0.00 USDC</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Shared with vendors</span>
-                </td>
-                <td class="px-gutter-md py-gutter-md whitespace-nowrap">
-                  <span data-component-id="badge-status-cancelled" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-cancelled-bg text-status-cancelled-text font-label text-label-md">
-                    <span class="w-1.5 h-1.5 rounded-full bg-status-cancelled-text" aria-hidden="true"></span>
-                    <span data-design-text-token="label-md">Cancelled</span>
-                  </span>
-                </td>
-                <td class="px-gutter-lg py-gutter-md whitespace-nowrap text-right">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Refunds settled</span>
-                </td>
-              </tr>
-
-            </tbody>
-          </table>
-        </div>
-      </section>
-
+        </section>
+      </template>
     </main>
+    <AppFooter />
 
-    <!-- Footer -->
-    <footer class="bg-light-surface-container-lowest border-t border-light-outline-variant/60 py-gutter-xl">
-      <div class="max-w-7xl mx-auto px-5 md:px-page-x flex flex-col sm:flex-row items-start sm:items-center justify-between gap-gutter-md">
-        <div class="flex items-center gap-gutter-sm">
-          <span data-design-text-token="title-md" class="font-headline text-title-md text-light-primary">BoothVault</span>
-          <span class="text-light-outline-variant" aria-hidden="true">·</span>
-          <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Event booth escrow built for local markets</span>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-gutter-sm">
-          <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-light-surface-container-low border border-light-outline-variant/60">
-            <span class="w-2 h-2 rounded-full bg-status-released-text" aria-hidden="true"></span>
-            <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">Testnet demo</span>
-            <span class="text-light-outline-variant" aria-hidden="true">·</span>
-            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant">Stellar Testnet</span>
-          </span>
-        </div>
-      </div>
-    </footer>
-
-  </div>
-
-  <!-- Cancel Event Confirmation Dialog (Interactive) -->
-  <div id="cancel-modal" hidden role="dialog" aria-modal="true" aria-labelledby="cancel-modal-title" class="fixed inset-0 z-50 bg-light-scrim/60 flex items-center justify-center p-5">
-    <div class="bg-light-surface-container-lowest border border-light-outline-variant/70 rounded-lg max-w-lg w-full p-gutter-lg md:p-gutter-xl shadow-[0_16px_40px_-8px_rgba(0,17,42,0.20)] flex flex-col gap-gutter-lg">
-      <div class="flex items-start justify-between gap-gutter-md">
-        <div class="flex items-center gap-gutter-md">
-          <div class="w-11 h-11 rounded-full bg-status-cancelled-bg text-status-cancelled-text flex items-center justify-center shrink-0">
-            <span class="material-symbols-outlined text-title-lg" aria-hidden="true">warning</span>
-          </div>
-          <div class="flex flex-col gap-0.5">
-            <h2 id="cancel-modal-title" data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary">Cancel event?</h2>
-            <p id="cancel-modal-event" data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Ballard Makers Market</p>
-          </div>
-        </div>
-        <button type="button" onclick="closeCancelDialog()" aria-label="Close dialog" class="w-9 h-9 rounded flex items-center justify-center text-light-on-surface-variant hover:bg-light-surface-container-low cursor-pointer">
-          <span class="material-symbols-outlined text-title-lg" aria-hidden="true">close</span>
-        </button>
-      </div>
-
+    <ModalShell v-if="cancelFor" title="Cancel event?" :subtitle="cancelFor.title" icon="warning" tone="danger" @close="cancelFor = null">
       <div class="rounded-md bg-status-cancelled-bg/60 border border-status-cancelled-text/25 p-gutter-md">
-        <p data-design-text-token="body-md" class="font-body text-body-md text-status-cancelled-text">
-          All booked vendors will be refunded in full, and your staked bond will be shared equally among them. This action cannot be undone.
-        </p>
+        <p class="font-body text-body-md text-status-cancelled-text">All booked vendors can claim a full refund, and your staked bond is shared equally among them. This cannot be undone, and it counts against your trust score.</p>
       </div>
-
       <div class="rounded-md bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-sm">
-        <div class="flex items-center justify-between gap-gutter-sm">
-          <span id="cancel-modal-booths-label" data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Vendor refunds (8 booths)</span>
-          <span id="cancel-modal-escrow" data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary tabular-nums">1,120.00 USDC</span>
-        </div>
-        <div class="flex items-center justify-between gap-gutter-sm">
-          <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Staked bond shared with vendors</span>
-          <span id="cancel-modal-bond" data-design-text-token="label-lg" class="font-label text-label-lg text-status-cancelled-text tabular-nums">250.00 USDC</span>
-        </div>
-        <div class="pt-gutter-sm border-t border-light-outline-variant/50 flex items-center justify-between gap-gutter-sm">
-          <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Bonus per booked booth</span>
-          <span id="cancel-modal-share" data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary tabular-nums">31.25 USDC</span>
-        </div>
+        <div class="flex items-center justify-between"><span class="font-body text-body-sm text-light-on-surface-variant">Vendor refunds ({{ cancelFor.booked }} booth{{ cancelFor.booked === 1 ? '' : 's' }})</span><span class="font-label text-label-lg tabular-nums">{{ money(cancelFor.price * BigInt(cancelFor.booked)) }}</span></div>
+        <div class="flex items-center justify-between"><span class="font-body text-body-sm text-light-on-surface-variant">Bond shared with vendors</span><span class="font-label text-label-lg text-status-cancelled-text tabular-nums">{{ cancelFor.booked ? money(cancelFor.bond) : money(0n) }}</span></div>
+        <p v-if="!cancelFor.booked" class="font-body text-body-sm text-light-on-surface-variant">Nobody has booked yet, so there is no penalty and you can reclaim your bond afterwards.</p>
       </div>
-
-      <div class="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-gutter-sm">
-        <button type="button" onclick="closeCancelDialog()" class="px-gutter-lg py-2.5 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-lg hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer">
-          <span data-design-text-token="label-lg">Keep event</span>
-        </button>
-        <button type="button" onclick="closeCancelDialog()" class="px-gutter-lg py-2.5 rounded bg-status-cancelled-text text-on-accent font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change cursor-pointer">
-          <span data-design-text-token="label-lg">Confirm cancellation</span>
-        </button>
-      </div>
-    </div>
+      <template #actions>
+        <button type="button" :class="btn2" @click="cancelFor = null">Keep event</button>
+        <button type="button" :class="btnDanger" :disabled="busy" @click="doCancel">{{ busy ? 'Waiting for wallet...' : 'Confirm cancellation' }}</button>
+      </template>
+    </ModalShell>
   </div>
 </template>
-
-<script setup>
-import AppHeader from '../components/AppHeader.vue'
-</script>

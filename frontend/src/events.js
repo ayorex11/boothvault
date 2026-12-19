@@ -48,6 +48,9 @@ function build(meta, c, stats) {
     soldOut: left <= 0,
     cancelled: c.cancelled,
     completed: c.completed,
+    completedAt: c.completedAt,
+    openDisputes: c.openDisputes,
+    bondClaimed: c.bondClaimed,
     eventTime: c.eventTime,
     closed,
     dateLong: dateLong(c.eventTime),
@@ -98,3 +101,21 @@ export async function loadEvent(id) {
 
 export const recordTx = (hash, kind, eventId, bookingId) =>
   api('/tx', { method: 'POST', body: { tx_hash: hash, kind, event_id: eventId ?? null, booking_id: bookingId ?? null } }).catch(() => {})
+
+/** An event that exists on-chain but has no saved details (e.g. made from the command line). */
+async function looseEvent(id) {
+  const c = await chain.getEvent(id)
+  const meta = { on_chain_id: id, title: `Event #${id}`, description: '', location: '', category: '', image_url: '', organiser: c.organiser }
+  return build(meta, c, await statsFor(c.organiser))
+}
+
+/** Every booking on the contract, each joined with its event. Fine at demo scale. */
+export async function loadBookings(preloaded) {
+  const [n, events] = await Promise.all([chain.bookingCount(), preloaded || loadEvents()])
+  const byId = new Map(events.map((e) => [e.id, e]))
+  const raw = await Promise.all(Array.from({ length: n }, (_, i) => chain.getBooking(i + 1)))
+  for (const eid of new Set(raw.map((b) => b.eventId))) {
+    if (!byId.has(eid)) byId.set(eid, await looseEvent(eid))
+  }
+  return raw.map((b) => ({ ...b, event: byId.get(b.eventId) }))
+}

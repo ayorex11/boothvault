@@ -1,431 +1,267 @@
-<!-- Ported from Stitch: boothvault_my_bookings -->
+<script setup>
+import { ref, computed, watch, onMounted } from 'vue'
+import AppHeader from '../components/AppHeader.vue'
+import AppFooter from '../components/AppFooter.vue'
+import StatCard from '../components/StatCard.vue'
+import StatusPill from '../components/StatusPill.vue'
+import ModalShell from '../components/ModalShell.vue'
+import { wallet, connect } from '../wallet'
+import * as chain from '../chain'
+import { api } from '../api'
+import { loadBookings } from '../events'
+import { act } from '../actions'
+import { money, toUnits, explainError } from '../chainutil'
+import { EXPLORER } from '../config'
+import { useNow } from '../useNow'
+
+const now = useNow()
+const bookings = ref([])
+const txs = ref([])
+const loading = ref(false)
+const loadError = ref('')
+const busy = ref(false)
+const resale = ref(null) // { b, price }
+const disputeFor = ref(null)
+
+async function load() {
+  if (!wallet.address) return
+  loading.value = true
+  loadError.value = ''
+  try {
+    const [all, mine] = await Promise.all([loadBookings(), api('/me/tx').catch(() => [])])
+    bookings.value = all.filter((b) => b.owner === wallet.address).sort((a, b) => b.id - a.id)
+    txs.value = mine
+  } catch (e) {
+    loadError.value = explainError(e)
+  } finally {
+    loading.value = false
+  }
+}
+onMounted(load)
+watch(() => wallet.address, load)
+
+const sum = (list) => list.reduce((t, b) => t + b.amount, 0n)
+const inEscrow = computed(() => bookings.value.filter((b) => ['Held', 'Disputed'].includes(b.status)))
+const released = computed(() => bookings.value.filter((b) => b.status === 'Released'))
+const refunded = computed(() => bookings.value.filter((b) => b.status === 'Refunded'))
+
+function pill(b) {
+  if (b.status === 'Disputed') return 'disputed'
+  if (b.status === 'Released') return 'released'
+  if (b.status === 'Refunded') return 'refunded'
+  if (b.event.cancelled) return 'cancelled'
+  return b.listed ? 'resale' : 'held'
+}
+
+function can(b) {
+  const e = b.event
+  const held = b.status === 'Held'
+  const windowEnd = e.completedAt + e.windowSecs
+  return {
+    resale: held && !b.listed && !e.cancelled && now.value < e.eventTime,
+    delist: held && b.listed,
+    dispute: held && e.completed && now.value < windowEnd,
+    release: held && e.completed && now.value >= windowEnd,
+    refund: held && (e.cancelled || (!e.completed && now.value > e.eventTime + e.windowSecs)),
+  }
+}
+
+function steps(b) {
+  const e = b.event
+  const started = e.cancelled || now.value >= e.eventTime
+  const windowEnd = e.completedAt + e.windowSecs
+  const closed = b.status === 'Released' || b.status === 'Refunded'
+  return [
+    { label: 'Booked', state: 'done' },
+    { label: e.cancelled ? 'Cancelled' : 'Event day', state: started ? 'done' : 'active' },
+    { label: 'Dispute window', state: e.cancelled ? 'idle' : e.completed ? (now.value < windowEnd ? 'active' : 'done') : 'idle' },
+    { label: b.status === 'Refunded' ? 'Refunded' : 'Released', state: closed ? 'done' : 'idle' },
+  ]
+}
+
+function hint(b) {
+  const e = b.event
+  if (b.status === 'Disputed') return 'Your payment is locked until an administrator decides.'
+  if (b.status === 'Held' && e.cancelled) return 'The organiser cancelled. Claim your refund plus your share of their bond.'
+  if (b.status === 'Held' && !e.completed && now.value >= e.eventTime) {
+    const t = new Date((e.eventTime + e.windowSecs) * 1000).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+    return now.value > e.eventTime + e.windowSecs
+      ? 'The organiser never confirmed the event, so you can claim a refund.'
+      : `Waiting for the organiser to confirm. If they have not by ${t}, you can claim a refund.`
+  }
+  if (b.status === 'Held' && e.completed && now.value < e.completedAt + e.windowSecs) return 'The event is confirmed. You can raise a dispute until the window closes.'
+  if (b.status === 'Held' && e.completed) return 'The dispute window has closed. The payment can now be released to the organiser.'
+  return ''
+}
+
+function txFor(b) {
+  const t = txs.value.find((x) => x.booking_id === b.id)
+  return t ? { url: `${EXPLORER}/tx/${t.tx_hash}`, short: `${t.tx_hash.slice(0, 4)}...${t.tx_hash.slice(-4)}` } : { url: `${EXPLORER}/contract/${b.owner}`, short: 'account' }
+}
+const kindLabel = { create_event: 'Created event', book: 'Booked a booth', release: 'Released payment', refund: 'Claimed refund', raise_dispute: 'Raised dispute', list_booking: 'Listed for resale', delist_booking: 'Removed listing', buy_booking: 'Bought a booking', confirm_completion: 'Confirmed event', cancel_event: 'Cancelled event', reclaim_bond: 'Reclaimed bond', resolve: 'Resolved dispute' }
+
+async function run(fn, meta) {
+  busy.value = true
+  const r = await act(fn, meta)
+  busy.value = false
+  if (r) await load()
+  return r
+}
+const doRefund = (b) => run(() => chain.refund(wallet.address, b.id), { kind: 'refund', eventId: b.eventId, bookingId: b.id, ok: 'Refund sent to your wallet.' })
+const doRelease = (b) => run(() => chain.release(wallet.address, b.id), { kind: 'release', eventId: b.eventId, bookingId: b.id, ok: 'Payment released to the organiser.' })
+const doDelist = (b) => run(() => chain.delistBooking(wallet.address, b.id), { kind: 'delist_booking', eventId: b.eventId, bookingId: b.id, ok: 'Listing removed.' })
+async function doDispute() {
+  const b = disputeFor.value
+  if (await run(() => chain.raiseDispute(wallet.address, b.id), { kind: 'raise_dispute', eventId: b.eventId, bookingId: b.id, ok: 'Dispute raised. Your funds stay locked.' })) disputeFor.value = null
+}
+
+// ---- resale modal maths (BigInt, 7 decimals) ----
+const maxAsk = computed(() => (resale.value ? (resale.value.b.amount * 15000n) / 10000n : 0n))
+const askUnits = computed(() => { try { return toUnits(resale.value.price) } catch { return null } })
+const askError = computed(() => {
+  if (!resale.value || !resale.value.price) return ''
+  const u = askUnits.value
+  if (u === null) return 'Enter a valid amount.'
+  if (u <= 0n) return 'Price must be above zero.'
+  if (u > maxAsk.value) return `Maximum is ${money(maxAsk.value)}.`
+  return ''
+})
+const royalty = computed(() => (askUnits.value ? (askUnits.value * 500n) / 10000n : 0n))
+const canList = computed(() => resale.value && askUnits.value && !askError.value)
+async function doList() {
+  const { b, price } = resale.value
+  if (await run(() => chain.listBooking(wallet.address, b.id, price), { kind: 'list_booking', eventId: b.eventId, bookingId: b.id, ok: 'Booking listed on the marketplace.' })) resale.value = null
+}
+
+const btn2 = 'px-gutter-md py-2 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-lg hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer disabled:opacity-50'
+const btn1 = 'px-gutter-md py-2 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary transition-colors duration-state-change cursor-pointer disabled:opacity-50'
+</script>
+
 <template>
-<div class="min-h-screen flex flex-col">
-
-    <!-- Top Navigation Bar (Shared App Shell) -->
+  <div class="min-h-screen flex flex-col bg-light-surface text-light-on-surface font-body">
     <AppHeader />
-
-    <main id="top" class="flex-1 max-w-7xl w-full mx-auto px-5 md:px-page-x py-section-sm md:py-12 flex flex-col gap-gutter-xl">
-
-      <!-- Page Header -->
-      <section aria-labelledby="bookings-heading" class="flex flex-col gap-gutter-lg">
+    <main class="flex-1 max-w-7xl w-full mx-auto px-5 md:px-page-x py-section-sm md:py-12 flex flex-col gap-gutter-xl">
+      <section class="flex flex-col gap-gutter-lg">
         <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-gutter-md">
           <div class="flex flex-col gap-gutter-xs">
-            <h1 id="bookings-heading" data-design-text-token="headline-lg" class="font-headline text-headline-lg-mobile md:text-headline-lg text-light-primary text-balance">My bookings</h1>
-            <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant max-w-prose">Track your booth deposits, escrow timelines, resale listings, and refunds in one place.</p>
+            <h1 class="font-headline text-headline-lg-mobile md:text-headline-lg text-light-primary text-balance">My bookings</h1>
+            <p class="font-body text-body-md text-light-on-surface-variant max-w-prose">Track your booth deposits, escrow timelines, resale listings, and refunds in one place.</p>
           </div>
-          <router-link to="/events" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-2.5 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary transition-colors duration-state-change shrink-0">
-            <span data-design-text-token="label-lg">Browse events</span>
-          </router-link>
+          <router-link to="/events" :class="btn1" class="inline-flex items-center justify-center shrink-0">Browse events</router-link>
         </div>
-
-        <!-- Summary Row of 3 Metric Cards -->
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-gutter-md">
-          <!-- Summary 1: Total in escrow -->
-          <div class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg shadow-[0_4px_16px_-4px_rgba(0,17,42,0.04)] flex flex-col gap-gutter-xs">
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Total in escrow</span>
-              <span class="material-symbols-outlined text-title-lg text-status-held-text" aria-hidden="true">lock</span>
-            </div>
-            <span data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary tabular-nums">425.00 USDC</span>
-            <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Across 3 active bookings</span>
-          </div>
-
-          <!-- Summary 2: Released to organisers -->
-          <div class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg shadow-[0_4px_16px_-4px_rgba(0,17,42,0.04)] flex flex-col gap-gutter-xs">
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Released to organisers</span>
-              <span class="material-symbols-outlined text-title-lg text-status-released-text" aria-hidden="true">check_circle</span>
-            </div>
-            <span data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary tabular-nums">310.00 USDC</span>
-            <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">1 completed market</span>
-          </div>
-
-          <!-- Summary 3: Refunded -->
-          <div class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg shadow-[0_4px_16px_-4px_rgba(0,17,42,0.04)] flex flex-col gap-gutter-xs">
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Refunded</span>
-              <span class="material-symbols-outlined text-title-lg text-status-refunded-text" aria-hidden="true">replay</span>
-            </div>
-            <span data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary tabular-nums">240.00 USDC</span>
-            <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Plus 40.00 USDC bond share</span>
-          </div>
+          <StatCard label="Total in escrow" icon="lock" icon-class="text-status-held-text" :value="money(sum(inEscrow))" :sub="`Across ${inEscrow.length} active booking${inEscrow.length === 1 ? '' : 's'}`" />
+          <StatCard label="Released to organisers" icon="check_circle" icon-class="text-status-released-text" :value="money(sum(released))" :sub="`${released.length} completed booking${released.length === 1 ? '' : 's'}`" />
+          <StatCard label="Refunded" icon="replay" icon-class="text-status-refunded-text" :value="money(sum(refunded))" :sub="`${refunded.length} refunded booking${refunded.length === 1 ? '' : 's'}`" />
         </div>
       </section>
 
-      <!-- Main Two-Column Content: Booking Cards (Left) + Recent Transactions (Right) -->
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-gutter-xl items-start">
+      <div v-if="!wallet.address" class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-xl text-center flex flex-col items-center gap-gutter-md">
+        <span class="material-symbols-outlined text-headline-lg text-light-on-surface-variant" aria-hidden="true">account_balance_wallet</span>
+        <h2 class="font-headline text-title-lg text-light-primary">Connect your wallet</h2>
+        <p class="font-body text-body-md text-light-on-surface-variant">Your bookings are read from the blockchain using your wallet address.</p>
+        <button type="button" :class="btn1" @click="connect">Connect wallet</button>
+      </div>
 
-        <!-- Left Column: Booking Cards List -->
-        <section aria-label="Booking list" class="lg:col-span-8 flex flex-col gap-gutter-lg">
+      <p v-else-if="loading && !bookings.length" class="py-12 text-center font-body text-body-md text-light-on-surface-variant">Loading your bookings from Stellar...</p>
+      <div v-else-if="loadError" class="bg-light-error-container text-light-on-error-container rounded-lg p-gutter-lg">{{ loadError }}</div>
 
-          <!-- Booking 1: HELD -->
-          <article data-component-id="card-booking" data-component-type="card" data-component-variant="action" class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] flex flex-col gap-gutter-lg">
+      <div v-else class="grid grid-cols-1 lg:grid-cols-12 gap-gutter-xl items-start">
+        <section class="lg:col-span-8 flex flex-col gap-gutter-lg">
+          <div v-if="!bookings.length" class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-xl text-center flex flex-col items-center gap-gutter-md">
+            <span class="material-symbols-outlined text-headline-lg text-light-on-surface-variant" aria-hidden="true">inventory_2</span>
+            <h2 class="font-headline text-title-lg text-light-primary">No bookings yet</h2>
+            <p class="font-body text-body-md text-light-on-surface-variant">Reserve a booth and your deposit will show up here.</p>
+            <router-link to="/events" :class="btn1">Browse events</router-link>
+          </div>
+
+          <article v-for="b in bookings" :key="b.id" class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] flex flex-col gap-gutter-lg">
             <header class="flex flex-wrap items-start justify-between gap-gutter-md">
               <div class="flex flex-col gap-1">
                 <div class="flex flex-wrap items-center gap-gutter-sm">
-                  <h2 data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary">Portland Sunday Makers Market</h2>
-                  <!-- COMPONENT: badge-status-held -->
-                  <span data-component-id="badge-status-held" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-held-bg text-status-held-text font-label text-label-md">
-                    <span class="w-1.5 h-1.5 rounded-full bg-status-held-text" aria-hidden="true"></span>
-                    <span data-design-text-token="label-md">Held</span>
-                  </span>
+                  <router-link :to="'/events/' + b.eventId" class="font-headline text-title-lg text-light-primary hover:underline">{{ b.event.title }}</router-link>
+                  <StatusPill :kind="pill(b)" />
                 </div>
-                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Oct 18, 2026 · Booth #12 (Corner 10×10ft)</p>
+                <p class="font-body text-body-sm text-light-on-surface-variant">{{ b.event.dateShort }} · Booking #{{ b.id }}<template v-if="b.listed"> · Asking {{ money(b.ask) }}</template></p>
               </div>
-
               <div class="flex flex-col items-start sm:items-end gap-1.5">
-                <span data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary tabular-nums">185.00 USDC</span>
-                <!-- COMPONENT: chip-stellar-verified -->
-                <a href="#tx-1" data-component-id="chip-stellar-verified" data-component-type="chip" data-component-variant="assist" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-light-surface-container-low border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change">
-                  <span class="material-symbols-outlined text-body-md text-status-released-text" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">check_circle</span>
-                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary">Verified on Stellar</span>
-                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">7a3f...91c2</span>
+                <span class="font-headline text-title-lg text-light-primary tabular-nums">{{ money(b.amount) }}</span>
+                <a :href="txFor(b).url" target="_blank" rel="noopener" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-light-surface-container-low border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change">
+                  <span class="material-symbols-outlined text-body-md text-status-released-text" style="font-variation-settings: 'FILL' 1;" aria-hidden="true">check_circle</span>
+                  <span class="font-label text-label-sm text-light-primary">Verified on Stellar</span>
+                  <span class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">{{ txFor(b).short }}</span>
                   <span class="material-symbols-outlined text-body-sm text-light-on-surface-variant" aria-hidden="true">open_in_new</span>
                 </a>
               </div>
             </header>
 
-            <!-- Escrow Timeline: Booked -> Event day -> Dispute window -> Released -->
-            <div class="rounded-md bg-light-surface-container-low p-gutter-md">
+            <div class="rounded-md bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-sm">
               <ol class="grid grid-cols-2 sm:grid-cols-4 gap-gutter-sm">
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-status-released-bg text-status-released-text flex items-center justify-center shrink-0">
+                <li v-for="s in steps(b)" :key="s.label" class="flex items-center gap-2">
+                  <span v-if="s.state === 'done'" class="w-5 h-5 rounded-full bg-status-released-bg text-status-released-text flex items-center justify-center shrink-0">
                     <span class="material-symbols-outlined text-body-sm" aria-hidden="true">check</span>
                   </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">Booked</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-status-held-bg text-status-held-text flex items-center justify-center shrink-0">
-                    <span class="w-2 h-2 rounded-full bg-status-held-text" aria-hidden="true"></span>
+                  <span v-else-if="s.state === 'active'" class="w-5 h-5 rounded-full bg-status-held-bg text-status-held-text flex items-center justify-center shrink-0">
+                    <span class="w-2 h-2 rounded-full bg-status-held-text"></span>
                   </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">Event day</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-light-surface-container-high text-light-on-surface-variant flex items-center justify-center shrink-0">
-                    <span class="w-1.5 h-1.5 rounded-full bg-light-outline" aria-hidden="true"></span>
+                  <span v-else class="w-5 h-5 rounded-full bg-light-surface-container-high text-light-on-surface-variant flex items-center justify-center shrink-0">
+                    <span class="w-1.5 h-1.5 rounded-full bg-light-outline"></span>
                   </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Dispute window</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-light-surface-container-high text-light-on-surface-variant flex items-center justify-center shrink-0">
-                    <span class="w-1.5 h-1.5 rounded-full bg-light-outline" aria-hidden="true"></span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Released</span>
+                  <span class="font-label text-label-md" :class="s.state === 'idle' ? 'text-light-on-surface-variant' : 'text-light-primary'">{{ s.label }}</span>
                 </li>
               </ol>
+              <p v-if="hint(b)" class="font-body text-body-sm text-light-on-surface-variant">{{ hint(b) }}</p>
             </div>
 
-            <footer class="pt-gutter-sm border-t border-light-outline-variant/40 flex flex-wrap items-center justify-end gap-gutter-sm">
-              <button type="button" class="px-gutter-md py-2 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-lg hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer">
-                <span data-design-text-token="label-lg">List for resale</span>
-              </button>
-              <button type="button" class="px-gutter-md py-2 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-lg hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer">
-                <span data-design-text-token="label-lg">Raise a dispute</span>
-              </button>
+            <footer v-if="can(b).resale || can(b).delist || can(b).dispute || can(b).release || can(b).refund" class="pt-gutter-sm border-t border-light-outline-variant/40 flex flex-wrap items-center justify-end gap-gutter-sm">
+              <button v-if="can(b).refund" type="button" :class="btn1" :disabled="busy" @click="doRefund(b)">Claim refund</button>
+              <button v-if="can(b).release" type="button" :class="btn1" :disabled="busy" @click="doRelease(b)">Release to organiser</button>
+              <button v-if="can(b).resale" type="button" :class="btn2" :disabled="busy" @click="resale = { b, price: '' }">List for resale</button>
+              <button v-if="can(b).delist" type="button" :class="btn2" :disabled="busy" @click="doDelist(b)">Remove listing</button>
+              <button v-if="can(b).dispute" type="button" :class="btn2" :disabled="busy" @click="disputeFor = b">Raise a dispute</button>
             </footer>
           </article>
-
-          <!-- Booking 2: DISPUTED -->
-          <article data-component-id="card-booking" data-component-type="card" data-component-variant="action" class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] flex flex-col gap-gutter-lg">
-            <header class="flex flex-wrap items-start justify-between gap-gutter-md">
-              <div class="flex flex-col gap-1">
-                <div class="flex flex-wrap items-center gap-gutter-sm">
-                  <h2 data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary">Fremont Vintage &amp; Vinyl</h2>
-                  <!-- COMPONENT: badge-status-disputed -->
-                  <span data-component-id="badge-status-disputed" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-disputed-bg text-status-disputed-text font-label text-label-md">
-                    <span class="w-1.5 h-1.5 rounded-full bg-status-disputed-text" aria-hidden="true"></span>
-                    <span data-design-text-token="label-md">Disputed</span>
-                  </span>
-                </div>
-                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Nov 7, 2026 · Booth #04 · Power hookup missing on arrival</p>
-              </div>
-
-              <div class="flex flex-col items-start sm:items-end gap-1.5">
-                <span data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary tabular-nums">95.00 USDC</span>
-                <a href="#tx-2" data-component-id="chip-stellar-verified" data-component-type="chip" data-component-variant="assist" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-light-surface-container-low border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change">
-                  <span class="material-symbols-outlined text-body-md text-status-released-text" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">check_circle</span>
-                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary">Verified on Stellar</span>
-                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">4c8e...20b1</span>
-                  <span class="material-symbols-outlined text-body-sm text-light-on-surface-variant" aria-hidden="true">open_in_new</span>
-                </a>
-              </div>
-            </header>
-
-            <!-- Escrow Timeline -->
-            <div class="rounded-md bg-light-surface-container-low p-gutter-md">
-              <ol class="grid grid-cols-2 sm:grid-cols-4 gap-gutter-sm">
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-status-released-bg text-status-released-text flex items-center justify-center shrink-0">
-                    <span class="material-symbols-outlined text-body-sm" aria-hidden="true">check</span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">Booked</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-status-released-bg text-status-released-text flex items-center justify-center shrink-0">
-                    <span class="material-symbols-outlined text-body-sm" aria-hidden="true">check</span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">Event day</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-status-disputed-bg text-status-disputed-text flex items-center justify-center shrink-0">
-                    <span class="w-2 h-2 rounded-full bg-status-disputed-text" aria-hidden="true"></span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-status-disputed-text">Dispute window</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-light-surface-container-high text-light-on-surface-variant flex items-center justify-center shrink-0">
-                    <span class="w-1.5 h-1.5 rounded-full bg-light-outline" aria-hidden="true"></span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Released</span>
-                </li>
-              </ol>
-            </div>
-
-            <footer class="pt-gutter-sm border-t border-light-outline-variant/40 flex flex-wrap items-center justify-between gap-gutter-sm">
-              <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Payout paused during review</span>
-              <button type="button" class="px-gutter-md py-2 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-lg hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer">
-                <span data-design-text-token="label-lg">View dispute details</span>
-              </button>
-            </footer>
-          </article>
-
-          <!-- Booking 3: REFUNDED -->
-          <article data-component-id="card-booking" data-component-type="card" data-component-variant="action" class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] flex flex-col gap-gutter-lg">
-            <header class="flex flex-wrap items-start justify-between gap-gutter-md">
-              <div class="flex flex-col gap-1">
-                <div class="flex flex-wrap items-center gap-gutter-sm">
-                  <h2 data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary">Eastside Street Food Fair</h2>
-                  <!-- COMPONENT: badge-status-refunded -->
-                  <span data-component-id="badge-status-refunded" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-refunded-bg text-status-refunded-text font-label text-label-md">
-                    <span class="w-1.5 h-1.5 rounded-full bg-status-refunded-text" aria-hidden="true"></span>
-                    <span data-design-text-token="label-md">Refunded</span>
-                  </span>
-                </div>
-                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Oct 24, 2026 · Event cancelled · Includes 40.00 USDC bond share</p>
-              </div>
-
-              <div class="flex flex-col items-start sm:items-end gap-1.5">
-                <span data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary tabular-nums">240.00 USDC</span>
-                <a href="#tx-3" data-component-id="chip-stellar-verified" data-component-type="chip" data-component-variant="assist" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-light-surface-container-low border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change">
-                  <span class="material-symbols-outlined text-body-md text-status-released-text" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">check_circle</span>
-                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary">Verified on Stellar</span>
-                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">9b12...64d0</span>
-                  <span class="material-symbols-outlined text-body-sm text-light-on-surface-variant" aria-hidden="true">open_in_new</span>
-                </a>
-              </div>
-            </header>
-
-            <!-- Escrow Timeline -->
-            <div class="rounded-md bg-light-surface-container-low p-gutter-md">
-              <ol class="grid grid-cols-2 sm:grid-cols-4 gap-gutter-sm">
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-status-released-bg text-status-released-text flex items-center justify-center shrink-0">
-                    <span class="material-symbols-outlined text-body-sm" aria-hidden="true">check</span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">Booked</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-status-cancelled-bg text-status-cancelled-text flex items-center justify-center shrink-0">
-                    <span class="material-symbols-outlined text-body-sm" aria-hidden="true">close</span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Event day</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-light-surface-container-high text-light-on-surface-variant flex items-center justify-center shrink-0">
-                    <span class="w-1.5 h-1.5 rounded-full bg-light-outline" aria-hidden="true"></span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Dispute window</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-status-refunded-bg text-status-refunded-text flex items-center justify-center shrink-0">
-                    <span class="material-symbols-outlined text-body-sm" aria-hidden="true">replay</span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">Refunded</span>
-                </li>
-              </ol>
-            </div>
-
-            <footer class="pt-gutter-sm border-t border-light-outline-variant/40 flex flex-wrap items-center justify-between gap-gutter-sm">
-              <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">280.00 USDC ready to withdraw</span>
-              <button type="button" class="px-gutter-md py-2 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary transition-colors duration-state-change cursor-pointer">
-                <span data-design-text-token="label-lg">Claim refund</span>
-              </button>
-            </footer>
-          </article>
-
-          <!-- Booking 4: LISTED FOR RESALE -->
-          <article data-component-id="card-booking" data-component-type="card" data-component-variant="action" class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] flex flex-col gap-gutter-lg">
-            <header class="flex flex-wrap items-start justify-between gap-gutter-md">
-              <div class="flex flex-col gap-1">
-                <div class="flex flex-wrap items-center gap-gutter-sm">
-                  <h2 data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary">Ballard Ceramics Pop-Up</h2>
-                  <!-- COMPONENT: badge-status-resale -->
-                  <span data-component-id="badge-status-resale" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-resale-bg text-status-resale-text font-label text-label-md">
-                    <span class="w-1.5 h-1.5 rounded-full bg-status-resale-text" aria-hidden="true"></span>
-                    <span data-design-text-token="label-md">Listed for resale</span>
-                  </span>
-                </div>
-                <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Nov 1, 2026 · Booth #07 · Listed on Marketplace</p>
-              </div>
-
-              <div class="flex flex-col items-start sm:items-end gap-1.5">
-                <span data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary tabular-nums">145.00 USDC</span>
-                <a href="#tx-4" data-component-id="chip-stellar-verified" data-component-type="chip" data-component-variant="assist" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-light-surface-container-low border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change">
-                  <span class="material-symbols-outlined text-body-md text-status-released-text" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">check_circle</span>
-                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary">Verified on Stellar</span>
-                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">2f5a...88e3</span>
-                  <span class="material-symbols-outlined text-body-sm text-light-on-surface-variant" aria-hidden="true">open_in_new</span>
-                </a>
-              </div>
-            </header>
-
-            <!-- Escrow Timeline -->
-            <div class="rounded-md bg-light-surface-container-low p-gutter-md">
-              <ol class="grid grid-cols-2 sm:grid-cols-4 gap-gutter-sm">
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-status-released-bg text-status-released-text flex items-center justify-center shrink-0">
-                    <span class="material-symbols-outlined text-body-sm" aria-hidden="true">check</span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">Booked</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-status-resale-bg text-status-resale-text flex items-center justify-center shrink-0">
-                    <span class="w-2 h-2 rounded-full bg-status-resale-text" aria-hidden="true"></span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">Event day</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-light-surface-container-high text-light-on-surface-variant flex items-center justify-center shrink-0">
-                    <span class="w-1.5 h-1.5 rounded-full bg-light-outline" aria-hidden="true"></span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Dispute window</span>
-                </li>
-                <li class="flex items-center gap-2">
-                  <span class="w-5 h-5 rounded-full bg-light-surface-container-high text-light-on-surface-variant flex items-center justify-center shrink-0">
-                    <span class="w-1.5 h-1.5 rounded-full bg-light-outline" aria-hidden="true"></span>
-                  </span>
-                  <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Released</span>
-                </li>
-              </ol>
-            </div>
-
-            <footer class="pt-gutter-sm border-t border-light-outline-variant/40 flex flex-wrap items-center justify-end gap-gutter-sm">
-              <button type="button" class="px-gutter-md py-2 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-lg hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer">
-                <span data-design-text-token="label-lg">Cancel listing</span>
-              </button>
-              <button type="button" class="px-gutter-md py-2 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-lg hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer">
-                <span data-design-text-token="label-lg">Raise a dispute</span>
-              </button>
-            </footer>
-          </article>
-
         </section>
 
-        <!-- Right-Hand Panel: Recent Transactions -->
-        <aside aria-labelledby="recent-tx-heading" class="lg:col-span-4 lg:sticky lg:top-28">
-          <div class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] flex flex-col gap-gutter-md">
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <h2 id="recent-tx-heading" data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary">Recent transactions</h2>
-              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant">Stellar Testnet</span>
-            </div>
-
-            <ul class="divide-y divide-light-outline-variant/40">
-              <!-- Tx 1 -->
-              <li class="py-gutter-md first:pt-0 flex items-start justify-between gap-gutter-sm">
-                <div class="flex flex-col gap-1">
-                  <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary">Escrow deposit</span>
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Portland Sunday Makers</span>
-                  <a href="#tx-1" class="inline-flex items-center gap-1 font-mono text-mono-sm text-light-on-surface-variant hover:text-light-primary tabular-nums">
-                    <span data-design-text-token="mono-sm">7a3f...91c2</span>
-                    <span class="material-symbols-outlined text-body-sm" aria-hidden="true">open_in_new</span>
-                  </a>
-                </div>
-                <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary tabular-nums shrink-0">-185.00 USDC</span>
-              </li>
-
-              <!-- Tx 2 -->
-              <li class="py-gutter-md flex items-start justify-between gap-gutter-sm">
-                <div class="flex flex-col gap-1">
-                  <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary">Resale listing</span>
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Ballard Ceramics Pop-Up</span>
-                  <a href="#tx-4" class="inline-flex items-center gap-1 font-mono text-mono-sm text-light-on-surface-variant hover:text-light-primary tabular-nums">
-                    <span data-design-text-token="mono-sm">2f5a...88e3</span>
-                    <span class="material-symbols-outlined text-body-sm" aria-hidden="true">open_in_new</span>
-                  </a>
-                </div>
-                <span data-design-text-token="label-md" class="font-label text-label-md text-status-resale-text tabular-nums shrink-0">145.00 USDC</span>
-              </li>
-
-              <!-- Tx 3 -->
-              <li class="py-gutter-md flex items-start justify-between gap-gutter-sm">
-                <div class="flex flex-col gap-1">
-                  <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary">Dispute opened</span>
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Fremont Vintage &amp; Vinyl</span>
-                  <a href="#tx-2" class="inline-flex items-center gap-1 font-mono text-mono-sm text-light-on-surface-variant hover:text-light-primary tabular-nums">
-                    <span data-design-text-token="mono-sm">4c8e...20b1</span>
-                    <span class="material-symbols-outlined text-body-sm" aria-hidden="true">open_in_new</span>
-                  </a>
-                </div>
-                <span data-design-text-token="label-md" class="font-label text-label-md text-status-disputed-text tabular-nums shrink-0">95.00 USDC</span>
-              </li>
-
-              <!-- Tx 4 -->
-              <li class="py-gutter-md flex items-start justify-between gap-gutter-sm">
-                <div class="flex flex-col gap-1">
-                  <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary">Bond refund ready</span>
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Eastside Street Food</span>
-                  <a href="#tx-3" class="inline-flex items-center gap-1 font-mono text-mono-sm text-light-on-surface-variant hover:text-light-primary tabular-nums">
-                    <span data-design-text-token="mono-sm">9b12...64d0</span>
-                    <span class="material-symbols-outlined text-body-sm" aria-hidden="true">open_in_new</span>
-                  </a>
-                </div>
-                <span data-design-text-token="label-md" class="font-label text-label-md text-status-released-text tabular-nums shrink-0">+280.00 USDC</span>
-              </li>
-
-              <!-- Tx 5 -->
-              <li class="py-gutter-md last:pb-0 flex items-start justify-between gap-gutter-sm">
-                <div class="flex flex-col gap-1">
-                  <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary">Escrow released</span>
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Silverlake Holiday Bazaar</span>
-                  <a href="#tx-5" class="inline-flex items-center gap-1 font-mono text-mono-sm text-light-on-surface-variant hover:text-light-primary tabular-nums">
-                    <span data-design-text-token="mono-sm">5d91...3a7f</span>
-                    <span class="material-symbols-outlined text-body-sm" aria-hidden="true">open_in_new</span>
-                  </a>
-                </div>
-                <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant tabular-nums shrink-0">310.00 USDC</span>
-              </li>
-            </ul>
-          </div>
+        <aside class="lg:col-span-4 bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg shadow-[0_4px_16px_-4px_rgba(0,17,42,0.04)] flex flex-col gap-gutter-md">
+          <h2 class="font-headline text-title-md text-light-primary">Recent transactions</h2>
+          <p v-if="!txs.length" class="font-body text-body-sm text-light-on-surface-variant">Nothing yet. Your on-chain activity will appear here.</p>
+          <ul v-else class="flex flex-col divide-y divide-light-outline-variant/40">
+            <li v-for="t in txs.slice(0, 8)" :key="t.tx_hash" class="py-gutter-sm flex items-center justify-between gap-gutter-sm">
+              <span class="font-body text-body-sm text-light-primary">{{ kindLabel[t.kind] || t.kind }}</span>
+              <a :href="`${EXPLORER}/tx/${t.tx_hash}`" target="_blank" rel="noopener" class="font-mono text-mono-sm text-light-on-surface-variant hover:underline tabular-nums">{{ t.tx_hash.slice(0, 4) }}...{{ t.tx_hash.slice(-4) }}</a>
+            </li>
+          </ul>
         </aside>
-
       </div>
-
     </main>
+    <AppFooter />
 
-    <!-- Footer (Shared App Shell) -->
-    <footer class="bg-light-surface-container-lowest border-t border-light-outline-variant/60 py-gutter-xl">
-      <div class="max-w-7xl mx-auto px-5 md:px-page-x flex flex-col sm:flex-row items-start sm:items-center justify-between gap-gutter-md">
-        <div class="flex items-center gap-gutter-sm">
-          <span data-design-text-token="title-md" class="font-headline text-title-md text-light-primary">BoothVault</span>
-          <span class="text-light-outline-variant" aria-hidden="true">·</span>
-          <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Event booth escrow built for local markets</span>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-gutter-sm">
-          <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-light-surface-container-low border border-light-outline-variant/60">
-            <span class="w-2 h-2 rounded-full bg-status-released-text" aria-hidden="true"></span>
-            <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">Testnet demo</span>
-            <span class="text-light-outline-variant" aria-hidden="true">·</span>
-            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant">Stellar Testnet</span>
-          </span>
-        </div>
+    <ModalShell v-if="resale" title="List booking for resale" :subtitle="resale.b.event.title" icon="sell" @close="resale = null">
+      <div class="flex flex-col gap-1.5">
+        <label for="ask" class="font-label text-label-lg text-light-primary">Asking price (USDC)</label>
+        <input id="ask" v-model="resale.price" type="text" inputmode="decimal" placeholder="e.g. 12" class="w-full rounded-md bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-2.5 font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-1 focus:ring-light-primary">
+        <span class="font-body text-body-sm" :class="askError ? 'text-light-error' : 'text-light-on-surface-variant'">{{ askError || `You paid ${money(resale.b.amount)}. Maximum resale price is ${money(maxAsk)} (150%).` }}</span>
       </div>
-    </footer>
+      <div class="rounded-md bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-sm">
+        <div class="flex items-center justify-between"><span class="font-body text-body-sm text-light-on-surface-variant">Organiser royalty (5%)</span><span class="font-label text-label-lg tabular-nums">{{ money(royalty) }}</span></div>
+        <div class="pt-gutter-sm border-t border-light-outline-variant/50 flex items-center justify-between"><span class="font-label text-label-lg text-light-primary">You receive</span><span class="font-headline text-title-md tabular-nums">{{ askUnits && !askError ? money(askUnits - royalty) : '—' }}</span></div>
+      </div>
+      <p class="font-body text-body-sm text-light-on-surface-variant">The buyer takes over this booking and its refund rights. If the event fails, refunds are paid at the original price.</p>
+      <template #actions>
+        <button type="button" :class="btn2" @click="resale = null">Cancel</button>
+        <button type="button" :class="btn1" :disabled="busy || !canList" @click="doList">{{ busy ? 'Waiting for wallet...' : 'List booking' }}</button>
+      </template>
+    </ModalShell>
 
+    <ModalShell v-if="disputeFor" title="Raise a dispute?" :subtitle="disputeFor.event.title" icon="gavel" tone="warn" @close="disputeFor = null">
+      <div class="rounded-md bg-status-disputed-bg/60 border border-status-disputed-text/25 p-gutter-md">
+        <p class="font-body text-body-md text-status-disputed-text">Your {{ money(disputeFor.amount) }} stays locked in escrow until an administrator decides whether to pay the organiser or refund you. The organiser cannot be paid while a dispute is open.</p>
+      </div>
+      <template #actions>
+        <button type="button" :class="btn2" @click="disputeFor = null">Keep as is</button>
+        <button type="button" :class="btn1" :disabled="busy" @click="doDispute">{{ busy ? 'Waiting for wallet...' : 'Raise dispute' }}</button>
+      </template>
+    </ModalShell>
   </div>
 </template>
-
-<script setup>
-import AppHeader from '../components/AppHeader.vue'
-</script>

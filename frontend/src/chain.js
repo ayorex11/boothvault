@@ -98,3 +98,16 @@ export const createEvent = (who, p) =>
     A.u64(p.eventTime), A.u64(p.disputeWindow), A.i128(toUnits(p.bond)),
   ])
 export const book = (who, eventId) => write('book', who, [A.addr(who), A.u32(eventId)])
+
+// ---------- more writes ----------
+const id32 = (n) => A.u32(n)
+export const confirmCompletion = (who, eventId) => write('confirm_completion', who, [id32(eventId)])
+export const cancelEvent = (who, eventId) => write('cancel_event', who, [id32(eventId)])
+export const reclaimBond = (who, eventId) => write('reclaim_bond', who, [id32(eventId)])
+export const release = (who, bookingId) => write('release', who, [id32(bookingId)])
+export const refund = (who, bookingId) => write('refund', who, [id32(bookingId)])
+export const raiseDispute = (who, bookingId) => write('raise_dispute', who, [id32(bookingId)])
+export const listBooking = (who, bookingId, ask) => write('list_booking', who, [id32(bookingId), A.i128(toUnits(ask))])
+export const delistBooking = (who, bookingId) => write('delist_booking', who, [id32(bookingId)])
+export const buyBooking = (who, bookingId, maxPrice) => write('buy_booking', who, [A.addr(who), id32(bookingId), A.i128(maxPrice)])
+export const resolve = (who, bookingId, payOrganiser) => write('resolve', who, [id32(bookingId), A.bool(payOrganiser)])
