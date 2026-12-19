@@ -3,7 +3,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 const routes = [
   { path: '/', name: 'Landing', component: () => import('./views/Landing.vue') },
   { path: '/events', name: 'BrowseEvents', component: () => import('./views/BrowseEvents.vue') },
-  { path: '/events/1', name: 'EventDetail', component: () => import('./views/EventDetail.vue') },
+  { path: '/events/:id', name: 'EventDetail', component: () => import('./views/EventDetail.vue') },
   { path: '/preview/wallet-confirm', name: 'WalletConfirm', component: () => import('./views/WalletConfirm.vue') },
   { path: '/bookings', name: 'MyBookings', component: () => import('./views/MyBookings.vue') },
   { path: '/marketplace', name: 'Marketplace', component: () => import('./views/Marketplace.vue') },

@@ -3,46 +3,7 @@
 <div class="min-h-screen flex flex-col">
 
     <!-- Top Navigation Bar (Shared App Shell) -->
-    <header class="sticky top-0 z-30 bg-light-surface-container-lowest border-b border-light-outline-variant/60">
-      <div class="max-w-7xl mx-auto px-5 md:px-page-x h-20 flex items-center justify-between gap-gutter-md">
-        <router-link to="/" class="inline-flex items-center gap-2.5 shrink-0 rounded-sm">
-          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-            <rect width="32" height="32" rx="8" fill="#00112A"></rect>
-            <path d="M8 12.5C8 11.1193 9.11929 10 10.5 10H21.5C22.8807 10 24 11.1193 24 12.5V21.5C24 22.8807 22.8807 24 21.5 24H10.5C9.11929 24 8 22.8807 8 21.5V12.5Z" stroke="#FFFFFF" stroke-width="2"></path>
-            <path d="M12 10V8.5C12 7.67157 12.6716 7 13.5 7H18.5C19.3284 7 20 7.67157 20 8.5V10" stroke="#C94227" stroke-width="2" stroke-linecap="round"></path>
-            <circle cx="16" cy="17" r="2.25" fill="#C94227"></circle>
-          </svg>
-          <span data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary">BoothVault</span>
-        </router-link>
-
-        <nav aria-label="Primary navigation" class="hidden lg:flex items-center gap-gutter-lg">
-          <router-link to="/events" data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface-variant">Events</router-link>
-          <router-link to="/marketplace" aria-current="page" data-design-text-token="label-lg" class="font-label text-label-lg text-accent border-b-2 border-accent pb-1">Marketplace</router-link>
-          <router-link to="/bookings" data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface-variant">My Bookings</router-link>
-          <router-link to="/organiser" data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface-variant">Organiser</router-link>
-        </nav>
-
-        <div class="flex items-center gap-gutter-sm md:gap-gutter-md">
-          <div role="group" aria-label="Switch role" class="hidden sm:inline-flex items-center p-1 rounded-full bg-light-surface-container-low border border-light-outline-variant/60">
-            <button type="button" aria-pressed="true" class="px-3 py-1 rounded-full font-label text-label-md bg-light-surface-container-lowest text-light-primary shadow-sm">
-              <span data-design-text-token="label-md">Vendor</span>
-            </button>
-            <button type="button" aria-pressed="false" class="px-3 py-1 rounded-full font-label text-label-md text-light-on-surface-variant">
-              <span data-design-text-token="label-md">Organiser</span>
-            </button>
-          </div>
-
-          <button data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center justify-center gap-1.5 sm:gap-gutter-sm px-3 sm:px-gutter-md py-2 sm:py-2.5 rounded bg-light-surface-container-low text-light-primary border border-light-outline-variant font-label text-label-lg shrink-0">
-            <span class="material-symbols-outlined text-title-md hidden sm:inline-block text-status-released-text" aria-hidden="true">verified</span>
-            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm tabular-nums">G7F2...QS4</span>
-          </button>
-
-          <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Toggle navigation menu" class="lg:hidden inline-flex items-center justify-center w-10 h-10 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant">
-            <span class="material-symbols-outlined text-title-lg" aria-hidden="true">menu</span>
-          </button>
-        </div>
-      </div>
-    </header>
+    <AppHeader />
 
     <main id="top" class="flex-1 max-w-7xl w-full mx-auto px-5 md:px-page-x py-section-sm md:py-12 flex flex-col gap-gutter-xl">
       <div class="flex flex-col gap-gutter-xs">
@@ -115,3 +76,7 @@
 
   </div>
 </template>
+
+<script setup>
+import AppHeader from '../components/AppHeader.vue'
+</script>
