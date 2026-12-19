@@ -14,10 +14,10 @@
             <h1 id="organiser-heading" data-design-text-token="headline-lg" class="font-headline text-headline-lg-mobile md:text-headline-lg text-light-primary text-balance">Organiser dashboard</h1>
             <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant max-w-prose">Manage your market events, track vendor escrow balances, and release or reclaim your staked bonds.</p>
           </div>
-          <button type="button" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-2.5 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary transition-colors duration-state-change shrink-0 cursor-pointer">
+          <router-link to="/organiser/new" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-2.5 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary transition-colors duration-state-change shrink-0 cursor-pointer">
             <span class="material-symbols-outlined text-title-md" aria-hidden="true">add</span>
             <span data-design-text-token="label-lg">Create event</span>
-          </button>
+          </router-link>
         </div>
 
         <!-- 4 Summary Cards -->

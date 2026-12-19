@@ -312,6 +312,7 @@ async function confirmBooking() {
     notify('Booth reserved. Your payment is held in escrow.', { type: 'success', link: `${EXPLORER}/tx/${hash}` })
     await load()
   } catch (e) {
+    console.error('[booking]', e)
     notify(explainError(e), { type: 'error' })
   } finally {
     busy.value = false

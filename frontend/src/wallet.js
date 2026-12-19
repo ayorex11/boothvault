@@ -1,7 +1,4 @@
 import { reactive } from 'vue'
-import { StellarWalletsKit } from '@creit.tech/stellar-wallets-kit/sdk'
-import { defaultModules } from '@creit.tech/stellar-wallets-kit/modules/utils'
-import { Networks } from '@creit.tech/stellar-wallets-kit/types'
 import { api, setToken } from './api'
 
 const SESSION_KEY = 'bv-session'
@@ -17,11 +14,22 @@ export const wallet = reactive({
 
 export const shortAddress = (a) => (a ? `${a.slice(0, 4)}...${a.slice(-3)}` : '')
 
-let kitReady = false
-export function initKit() {
-  if (kitReady) return
-  StellarWalletsKit.init({ modules: defaultModules(), network: Networks.TESTNET })
-  kitReady = true
+let kitPromise
+/** Loads the wallet library on first use, so pages that never touch a wallet stay light. */
+export function getKit() {
+  kitPromise ||= (async () => {
+    const [{ StellarWalletsKit }, { Networks }, { xBullModule }, { VarialModule }, { LobstrModule }] = await Promise.all([
+      import('@creit.tech/stellar-wallets-kit/sdk'),
+      import('@creit.tech/stellar-wallets-kit/types'),
+      import('@creit.tech/stellar-wallets-kit/modules/xbull'),
+      import('@creit.tech/stellar-wallets-kit/modules/varial'),
+      import('@creit.tech/stellar-wallets-kit/modules/lobstr'),
+    ])
+    // Albedo is left out on purpose: it cannot sign the login message.
+    StellarWalletsKit.init({ modules: [new xBullModule(), new VarialModule(), new LobstrModule()], network: Networks.TESTNET })
+    return { StellarWalletsKit, Networks }
+  })()
+  return kitPromise
 }
 
 export function setRole(role) {
@@ -42,7 +50,7 @@ export async function connect() {
   wallet.error = ''
   wallet.connecting = true
   try {
-    initKit()
+    const { StellarWalletsKit, Networks } = await getKit()
     const { address } = await StellarWalletsKit.authModal()
     const { message } = await api('/auth/challenge', { method: 'POST', body: { address } })
     const { signedMessage } = await StellarWalletsKit.signMessage(message, {
@@ -62,7 +70,7 @@ export async function connect() {
 }
 
 export async function disconnect() {
-  try { initKit(); await StellarWalletsKit.disconnect() } catch { /* wallet may already be gone */ }
+  try { const { StellarWalletsKit } = await getKit(); await StellarWalletsKit.disconnect() } catch { /* wallet may already be gone */ }
   wallet.address = ''
   wallet.token = ''
   setToken('')

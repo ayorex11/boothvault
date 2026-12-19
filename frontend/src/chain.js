@@ -1,7 +1,6 @@
 import { rpc, Contract, TransactionBuilder, BASE_FEE, scValToNative } from '@stellar/stellar-sdk'
-import { StellarWalletsKit } from '@creit.tech/stellar-wallets-kit/sdk'
 import { RPC_URL, CONTRACT_ID, NETWORK_PASSPHRASE, READ_ACCOUNT } from './config'
-import { initKit } from './wallet'
+import { getKit } from './wallet'
 import { A, toUnits } from './chainutil'
 
 const server = new rpc.Server(RPC_URL)
@@ -24,7 +23,7 @@ async function read(method, args = []) {
 }
 
 async function ensureSigner(address) {
-  initKit()
+  const { StellarWalletsKit } = await getKit()
   try {
     const { address: a } = await StellarWalletsKit.getAddress()
     if (a === address) return
@@ -36,6 +35,7 @@ async function ensureSigner(address) {
 /** Build, simulate, sign in the wallet, submit, and wait for the result. */
 export async function write(method, source, args) {
   await ensureSigner(source)
+  const { StellarWalletsKit } = await getKit()
   const account = await server.getAccount(source)
   const prepared = await server.prepareTransaction(build(account, method, args))
   const { signedTxXdr } = await StellarWalletsKit.signTransaction(prepared.toXDR(), {

@@ -383,6 +383,7 @@ async function publish() {
     notify('Event published on Stellar.', { type: 'success', link: `${EXPLORER}/tx/${hash}` })
     router.push(`/events/${id}`)
   } catch (e) {
+    console.error('[publish]', e)
     notify(explainError(e), { type: 'error' })
   } finally {
     busy.value = false
