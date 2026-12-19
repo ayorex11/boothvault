@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { wallet, shortAddress, connect, disconnect, setRole } from '../wallet'
+import { wallet, shortAddress, connect, disconnect } from '../wallet'
 import { ADMIN_ADDRESS } from '../config'
 
 const route = useRoute()
@@ -18,8 +18,14 @@ const baseLinks = [
 const links = computed(() => (wallet.address === ADMIN_ADDRESS ? [...baseLinks, { to: '/admin', label: 'Admin' }] : baseLinks))
 const isActive = (to) => route.path === to || route.path.startsWith(to + '/')
 
+// The toggle shows where you are: Organiser pages, Vendor pages, or neither.
+const activeRole = computed(() => {
+  const p = route.path
+  if (p.startsWith('/organiser')) return 'organiser'
+  if (p.startsWith('/bookings') || p.startsWith('/marketplace')) return 'vendor'
+  return null
+})
 function pickRole(role) {
-  setRole(role)
   router.push(role === 'organiser' ? '/organiser' : '/bookings')
 }
 async function copyAddress() {
@@ -57,9 +63,9 @@ async function signOut() {
         <div role="group" aria-label="Switch role" class="hidden sm:inline-flex items-center p-1 rounded-full bg-light-surface-container-low border border-light-outline-variant/60">
           <button
             v-for="r in ['vendor', 'organiser']" :key="r" type="button"
-            :aria-pressed="wallet.role === r" @click="pickRole(r)"
+            :aria-pressed="activeRole === r" @click="pickRole(r)"
             class="px-3 py-1 rounded-full font-label text-label-md capitalize transition-colors duration-state-change cursor-pointer"
-            :class="wallet.role === r ? 'bg-light-surface-container-lowest text-light-primary shadow-sm' : 'text-light-on-surface-variant hover:text-light-primary'"
+            :class="activeRole === r ? 'bg-light-surface-container-lowest text-light-primary shadow-sm' : 'text-light-on-surface-variant hover:text-light-primary'"
           >{{ r }}</button>
         </div>
 

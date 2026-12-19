@@ -57,6 +57,7 @@ export function normEvent(c) {
     organiser: c.organiser,
     price: BigInt(c.price),
     bond: BigInt(c.bond),
+    bondSlashed: BigInt(c.bond_slashed),
     capacity: num(c.capacity),
     booked: num(c.booked),
     eventTime: num(c.event_time),
@@ -66,6 +67,8 @@ export function normEvent(c) {
     completedAt: num(c.completed_at),
     openDisputes: num(c.open_disputes),
     bondClaimed: !!c.bond_claimed,
+    fullRefundBefore: num(c.full_refund_before),
+    halfRefundBefore: num(c.half_refund_before),
   }
 }
 const statusName = (s) => (Array.isArray(s) ? s[0] : s)
@@ -78,6 +81,7 @@ export function normBooking(id, c) {
     status: statusName(c.status),
     listed: !!c.listed,
     ask: BigInt(c.ask),
+    refund: BigInt(c.refund),
   }
 }
 
@@ -97,6 +101,7 @@ export const createEvent = (who, p) =>
   write('create_event', who, [
     A.addr(who), A.i128(toUnits(p.price)), A.u32(p.capacity),
     A.u64(p.eventTime), A.u64(p.disputeWindow), A.i128(toUnits(p.bond)),
+    A.u64(p.fullBefore), A.u64(p.halfBefore),
   ])
 export const book = (who, eventId) => write('book', who, [A.addr(who), A.u32(eventId)])
 
@@ -107,6 +112,7 @@ export const cancelEvent = (who, eventId) => write('cancel_event', who, [id32(ev
 export const reclaimBond = (who, eventId) => write('reclaim_bond', who, [id32(eventId)])
 export const release = (who, bookingId) => write('release', who, [id32(bookingId)])
 export const refund = (who, bookingId) => write('refund', who, [id32(bookingId)])
+export const cancelBooking = (who, bookingId) => write('cancel_booking', who, [id32(bookingId)])
 export const raiseDispute = (who, bookingId) => write('raise_dispute', who, [id32(bookingId)])
 export const listBooking = (who, bookingId, ask) => write('list_booking', who, [id32(bookingId), A.i128(toUnits(ask))])
 export const delistBooking = (who, bookingId) => write('delist_booking', who, [id32(bookingId)])

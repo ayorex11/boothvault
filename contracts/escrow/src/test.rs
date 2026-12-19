@@ -9,6 +9,8 @@ const PRICE: i128 = 100;
 const BOND: i128 = 200;
 const EVENT_TIME: u64 = 2_000;
 const WINDOW: u64 = 500;
+const FULL_BEFORE: u64 = 500; // full refund if cancelled 500s+ before the event
+const HALF_BEFORE: u64 = 200; // half refund 200s+ before
 
 struct Ctx {
     env: Env,
@@ -51,7 +53,7 @@ fn setup() -> Ctx {
 
 fn create(ctx: &Ctx, capacity: u32, bond: i128) -> u32 {
     ctx.client
-        .create_event(&ctx.organiser, &PRICE, &capacity, &EVENT_TIME, &WINDOW, &bond)
+        .create_event(&ctx.organiser, &PRICE, &capacity, &EVENT_TIME, &WINDOW, &bond, &FULL_BEFORE, &HALF_BEFORE)
 }
 
 #[test]
@@ -138,12 +140,14 @@ fn dispute_blocks_release_and_bond_until_resolved() {
     assert!(ctx.client.try_reclaim_bond(&ev).is_err());
 
     ctx.client.resolve(&bk, &false);
-    assert_eq!(bal(&ctx, &ctx.vendor), 1_000);
+    // vendor: fee back (100) plus the whole bond (100) because they were the only booking
+    assert_eq!(bal(&ctx, &ctx.vendor), 1_100);
     assert_eq!(ctx.client.get_booking(&bk).status, BookingStatus::Refunded);
     assert_eq!(ctx.client.get_stats(&ctx.organiser).lost_disputes, 1);
 
-    ctx.client.reclaim_bond(&ev);
-    assert_eq!(bal(&ctx, &ctx.organiser), 1_000);
+    // the whole bond went to the vendor, so there is nothing left to reclaim
+    assert!(ctx.client.try_reclaim_bond(&ev).is_err());
+    assert_eq!(bal(&ctx, &ctx.organiser), 900);
 }
 
 #[test]
@@ -295,4 +299,102 @@ fn seller_cannot_rebook_after_selling() {
     ctx.client.buy_booking(&ctx.buyer, &bk, &100);
     assert!(ctx.client.try_book(&ctx.vendor, &ev).is_err());
     assert!(ctx.client.has_booth(&ev, &ctx.buyer));
+}
+
+#[test]
+fn vendor_cancels_early_for_full_refund_and_booth_reopens() {
+    let ctx = setup();
+    let ev = create(&ctx, 1, 0);
+    let bk = ctx.client.book(&ctx.vendor, &ev); // t=1000, 1000s before the event
+    assert!(ctx.client.try_book(&ctx.buyer, &ev).is_err()); // sold out
+
+    ctx.client.cancel_booking(&bk);
+    assert_eq!(bal(&ctx, &ctx.vendor), 1_000);
+    let b = ctx.client.get_booking(&bk);
+    assert_eq!(b.status, BookingStatus::Cancelled);
+    assert_eq!(b.refund, PRICE);
+    assert_eq!(ctx.client.get_event(&ev).booked, 0);
+
+    // someone else can take the freed booth, but the canceller cannot come back
+    ctx.client.book(&ctx.buyer, &ev);
+    assert!(ctx.client.try_book(&ctx.vendor, &ev).is_err());
+    // cannot cancel twice
+    assert!(ctx.client.try_cancel_booking(&bk).is_err());
+}
+
+#[test]
+fn vendor_cancels_in_middle_tier_for_half_and_organiser_keeps_fee() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+    set_time(&ctx.env, 1_600); // 400s before the event: between 200 and 500
+
+    ctx.client.cancel_booking(&bk);
+    assert_eq!(bal(&ctx, &ctx.vendor), 950); // 900 + 50
+    assert_eq!(bal(&ctx, &ctx.organiser), 1_050); // 1000 + 50 fee
+    assert_eq!(ctx.client.get_booking(&bk).refund, 50);
+}
+
+#[test]
+fn vendor_cannot_cancel_too_late_or_after_start() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+
+    set_time(&ctx.env, 1_900); // only 100s left: inside the no-cancel zone
+    assert!(ctx.client.try_cancel_booking(&bk).is_err());
+    set_time(&ctx.env, EVENT_TIME);
+    assert!(ctx.client.try_cancel_booking(&bk).is_err());
+    assert_eq!(ctx.client.get_booking(&bk).status, BookingStatus::Held);
+}
+
+#[test]
+fn cancelling_booking_shrinks_bond_split_for_the_rest() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, BOND);
+    let first = ctx.client.book(&ctx.vendor, &ev);
+    let second = ctx.client.book(&ctx.buyer, &ev);
+    ctx.client.cancel_booking(&first);
+
+    ctx.client.cancel_event(&ev);
+    ctx.client.refund(&second);
+    // the remaining vendor gets their fee back plus the whole bond
+    assert_eq!(bal(&ctx, &ctx.buyer), 1_000 + BOND);
+}
+
+#[test]
+fn vendor_win_pays_bond_share_and_organiser_reclaims_the_rest() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, BOND); // bond 200, two booths booked => 100 each
+    let first = ctx.client.book(&ctx.vendor, &ev);
+    let second = ctx.client.book(&ctx.buyer, &ev);
+
+    set_time(&ctx.env, EVENT_TIME + 10);
+    ctx.client.confirm_completion(&ev);
+    ctx.client.raise_dispute(&first);
+    ctx.client.resolve(&first, &false);
+    // vendor: 1000 - 100 fee + 100 refund + 100 bond share
+    assert_eq!(bal(&ctx, &ctx.vendor), 1_100);
+
+    set_time(&ctx.env, EVENT_TIME + 10 + WINDOW);
+    ctx.client.reclaim_bond(&ev);
+    ctx.client.release(&second);
+    // organiser: 1000 - 200 bond + 100 bond left + 100 payment
+    assert_eq!(bal(&ctx, &ctx.organiser), 1_000);
+}
+
+#[test]
+fn organiser_win_keeps_the_whole_bond() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 100);
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+    set_time(&ctx.env, EVENT_TIME + 10);
+    ctx.client.confirm_completion(&ev);
+    ctx.client.raise_dispute(&bk);
+    ctx.client.resolve(&bk, &true);
+
+    set_time(&ctx.env, EVENT_TIME + 10 + WINDOW);
+    ctx.client.reclaim_bond(&ev);
+    // 1000 - 100 bond + 100 payout + 100 bond back
+    assert_eq!(bal(&ctx, &ctx.organiser), 1_100);
 }

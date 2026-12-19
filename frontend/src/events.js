@@ -16,6 +16,27 @@ export function tierOf(s) {
   return { label: 'New organiser', icon: 'person', cls: 'text-status-refunded-text' }
 }
 
+/** Vendor cancellation policies the organiser can pick. Times are seconds before the event. */
+export const POLICIES = [
+  { id: 'flexible', label: 'Flexible: full refund until 7 days before, 50% until 1 day before', full: 604800, half: 86400 },
+  { id: 'moderate', label: 'Moderate: full refund until 2 days before, 50% until 12 hours before', full: 172800, half: 43200 },
+  { id: 'strict', label: 'Strict: vendors cannot cancel (they can still resell)', full: 315360000, half: 315360000 },
+  { id: 'demo', label: 'Demo: full refund until 10 minutes before, 50% until 3 minutes before', full: 600, half: 180 },
+]
+const span = (sec) => (sec >= 172800 ? `${Math.round(sec / 86400)} days` : sec >= 86400 ? '1 day' : sec >= 3600 ? `${Math.round(sec / 3600)} hours` : `${Math.round(sec / 60)} minutes`)
+export function policyLabel(e) {
+  if (e.fullRefundBefore >= 315360000) return 'Vendors cannot cancel for a refund, but can resell their booth'
+  return `Cancel ${span(e.fullRefundBefore)}+ before for a full refund, ${span(e.halfRefundBefore)}+ before for 50%`
+}
+/** 1 = full refund, 0.5 = half, null = too late to cancel. */
+export function refundTier(e, now) {
+  const remaining = e.eventTime - now
+  if (remaining <= 0) return null
+  if (remaining >= e.fullBefore) return 1
+  if (remaining >= e.halfBefore) return 0.5
+  return null
+}
+
 export function windowLabel(sec) {
   if (sec < 3600) { const m = Math.round(sec / 60); return `${m} minute${m === 1 ? '' : 's'}` }
   const h = Math.round(sec / 3600)
@@ -40,7 +61,10 @@ function build(meta, c, stats) {
     organiser: c.organiser,
     initials: (meta.title || 'E').slice(0, 2).toUpperCase(),
     price: c.price,
-    bond: c.bond,
+    bond: c.bond - c.bondSlashed, // what is still at stake
+    bondTotal: c.bond,
+    bondSlashed: c.bondSlashed,
+    bondShare: c.booked ? ((c.bond / BigInt(c.booked)) < (c.bond - c.bondSlashed) ? c.bond / BigInt(c.booked) : c.bond - c.bondSlashed) : 0n,
     capacity: c.capacity,
     booked: c.booked,
     left,
@@ -57,6 +81,9 @@ function build(meta, c, stats) {
     dateShort: dateShort(c.eventTime),
     timeStr: timeStr(c.eventTime),
     windowSecs: c.disputeWindow,
+    fullBefore: c.fullRefundBefore,
+    halfBefore: c.halfRefundBefore,
+    policyLabel: policyLabel(c),
     windowLabel: windowLabel(c.disputeWindow),
     image: meta.image_url || defaultImage(meta.on_chain_id),
     stats,

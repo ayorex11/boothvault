@@ -164,12 +164,16 @@
                   <span class="material-symbols-outlined text-title-md text-status-released-text shrink-0 mt-0.5" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">schedule</span>
                   <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">{{ ev.windowLabel }} dispute window after the event before funds release</span>
                 </li>
+                <li class="flex items-start gap-2.5">
+                  <span class="material-symbols-outlined text-title-md text-status-released-text shrink-0 mt-0.5" aria-hidden="true">event_busy</span>
+                  <span class="font-body text-body-sm text-light-on-surface-variant">{{ ev.policyLabel }}</span>
+                </li>
               </ul>
             </div>
 
             <!-- Primary CTA -->
             <!-- COMPONENT: button-primary -->
-            <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" @click="openBooking" :disabled="!canBook" class="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-3.5 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary active:scale-[0.99] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-colors duration-state-change ease-state-change cursor-pointer">
+            <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" @click="onCta" :disabled="!canCta" class="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-3.5 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary active:scale-[0.99] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-colors duration-state-change ease-state-change cursor-pointer">
               <span data-design-text-token="label-lg">{{ ctaLabel }}</span>
             </button>
 
@@ -238,11 +242,11 @@
         </div>
         <div class="pt-gutter-sm border-t border-light-outline-variant/50 flex items-center justify-between gap-gutter-sm">
           <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Destination</span>
-          <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">BoothVault escrow contract</span>
+          <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">BoothVault escrow contract ({{ CONTRACT_ID.slice(0, 4) }}...{{ CONTRACT_ID.slice(-4) }})</span>
         </div>
         <div class="pt-gutter-sm border-t border-light-outline-variant/50 flex items-center justify-between gap-gutter-sm">
           <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Network fee</span>
-          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">0.00001 XLM</span>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">Shown in your wallet</span>
         </div>
       </div>
 
@@ -261,16 +265,17 @@
 
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import AppHeader from '../components/AppHeader.vue'
 import { wallet, connect } from '../wallet'
 import * as chain from '../chain'
 import { money, explainError } from '../chainutil'
 import { loadEvent, recordTx } from '../events'
 import { notify } from '../ui'
-import { EXPLORER } from '../config'
+import { EXPLORER, CONTRACT_ID } from '../config'
 
 const route = useRoute()
+const router = useRouter()
 const id = Number(route.params.id)
 const ev = ref(null)
 const loadMsg = ref('Loading event from Stellar...')
@@ -295,10 +300,12 @@ watch(() => wallet.address, checkBooth)
 
 const isOrganiser = computed(() => !!ev.value && wallet.address === ev.value.organiser)
 const canBook = computed(() => ev.value && !ev.value.soldOut && !ev.value.closed && !isOrganiser.value && !hasBooth.value)
+const canCta = computed(() => isOrganiser.value || canBook.value)
+function onCta() { if (isOrganiser.value) router.push('/organiser'); else openBooking() }
 const ctaLabel = computed(() => {
   const e = ev.value
   if (!e) return ''
-  if (isOrganiser.value) return 'You organise this event'
+  if (isOrganiser.value) return 'Manage event'
   if (hasBooth.value) return 'You already have a booth here'
   if (e.cancelled) return 'Event cancelled'
   if (e.closed) return 'Booking closed'

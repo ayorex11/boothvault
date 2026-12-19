@@ -34,56 +34,54 @@
 
           <!-- Hero Right: Grounded Escrow Preview Card -->
           <div class="lg:col-span-5">
-            <!-- COMPONENT: card-escrow-preview -->
-            <article data-component-id="card-escrow-preview" data-component-type="card" data-component-variant="elevated" class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_12px_32px_-8px_rgba(0,17,42,0.08)] flex flex-col gap-gutter-lg">
-              <header class="flex items-start justify-between gap-gutter-md">
-                <div class="flex flex-col gap-gutter-xs">
-                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant uppercase tracking-wider">Escrow booking preview</span>
-                  <h2 data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary text-balance">Portland Sunday Makers Market</h2>
-                  <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant text-balance">Booth #12 · Corner 10×10ft · Oct 18, 2026</p>
-                </div>
-                <!-- COMPONENT: badge-status-held -->
-                <span data-component-id="badge-status-held" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-held-bg text-status-held-text font-label text-label-md shrink-0">
-                  <span class="w-1.5 h-1.5 rounded-full bg-status-held-text" aria-hidden="true"></span>
-                  <span data-design-text-token="label-md">Held</span>
-                </span>
-              </header>
-
-              <!-- Organiser Trust Badge -->
-              <div class="flex flex-col gap-gutter-xs">
-                <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Hosted by <strong class="font-semibold text-light-primary">Willamette Pop-Up Collective</strong></span>
-                <!-- COMPONENT: badge-trust-verified -->
-                <div data-component-id="badge-trust-verified" data-component-type="badge" data-component-variant="trust" class="inline-flex flex-wrap items-center gap-gutter-sm px-3 py-1.5 rounded-full bg-light-surface-container-low border border-light-outline-variant/60 self-start">
-                  <span class="inline-flex items-center gap-1 text-status-released-text font-label text-label-md">
-                    <span class="material-symbols-outlined text-title-md" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">verified_user</span>
-                    <span data-design-text-token="label-md">Verified</span>
-                  </span>
-                  <span class="text-light-outline-variant" aria-hidden="true">·</span>
-                  <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant tabular-nums">24 completed · 0 cancelled · 0 disputes</span>
-                </div>
-              </div>
-
-              <!-- Protected Amounts -->
-              <div class="rounded-md bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-md">
-                <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
-                  <div class="flex flex-col">
-                    <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Vendor booth deposit</span>
-                    <span data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary tabular-nums">185.00 USDC</span>
+            <article class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_12px_32px_-8px_rgba(0,17,42,0.08)] flex flex-col gap-gutter-lg">
+              <template v-if="hero">
+                <header class="flex items-start justify-between gap-gutter-md">
+                  <div class="flex flex-col gap-gutter-xs">
+                    <span class="font-label text-label-sm text-light-on-surface-variant uppercase tracking-wider">Live on Stellar testnet</span>
+                    <h2 class="font-headline text-title-lg text-light-primary text-balance">{{ hero.title }}</h2>
+                    <p class="font-body text-body-sm text-light-on-surface-variant text-balance">{{ hero.dateShort }} · {{ hero.location || 'Location to be announced' }}</p>
                   </div>
-                  <!-- COMPONENT: chip-stellar-verified -->
-                  <a href="#stellar-tx" data-component-id="chip-stellar-verified" data-component-type="chip" data-component-variant="assist" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-light-surface-container-lowest border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change">
-                    <span class="material-symbols-outlined text-body-md text-status-released-text" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">check_circle</span>
-                    <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary">Verified on Stellar</span>
-                    <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">7a3f...91c2</span>
-                    <span class="material-symbols-outlined text-body-sm text-light-on-surface-variant" aria-hidden="true">open_in_new</span>
-                  </a>
+                  <span role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-held-bg text-status-held-text font-label text-label-md shrink-0">
+                    <span class="w-1.5 h-1.5 rounded-full bg-status-held-text"></span><span>{{ hero.statusLabel }}</span>
+                  </span>
+                </header>
+                <div class="flex flex-col gap-gutter-xs">
+                  <span class="font-body text-body-sm text-light-on-surface-variant">Hosted by <strong class="font-semibold text-light-primary font-mono">{{ hero.organiser.slice(0, 4) }}...{{ hero.organiser.slice(-4) }}</strong></span>
+                  <div class="inline-flex flex-wrap items-center gap-gutter-sm px-3 py-1.5 rounded-full bg-light-surface-container-low border border-light-outline-variant/60 self-start">
+                    <span class="inline-flex items-center gap-1 font-label text-label-md" :class="hero.tier.cls">
+                      <span class="material-symbols-outlined text-title-md" style="font-variation-settings: 'FILL' 1;">{{ hero.tier.icon }}</span><span>{{ hero.tier.label }}</span>
+                    </span>
+                    <span class="text-light-outline-variant">·</span>
+                    <span class="font-label text-label-sm text-light-on-surface-variant tabular-nums">{{ hero.stats.completed }} completed · {{ hero.stats.cancelled }} cancelled · {{ hero.stats.lostDisputes }} disputes</span>
+                  </div>
                 </div>
-
-                <div class="pt-gutter-sm border-t border-light-outline-variant/50 flex items-center justify-between gap-gutter-sm">
-                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Organiser cancellation bond staked</span>
-                  <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary tabular-nums">500.00 USDC</span>
+                <div class="rounded-md bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-md">
+                  <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+                    <div class="flex flex-col">
+                      <span class="font-body text-body-sm text-light-on-surface-variant">Booth fee held in escrow</span>
+                      <span class="font-headline text-title-lg text-light-primary tabular-nums">{{ money(hero.price) }}</span>
+                    </div>
+                    <a :href="hero.txUrl" target="_blank" rel="noopener" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-light-surface-container-lowest border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change">
+                      <span class="material-symbols-outlined text-body-md text-status-released-text" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+                      <span class="font-label text-label-sm text-light-primary">Verified on Stellar</span>
+                      <span class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">{{ hero.txShort }}</span>
+                      <span class="material-symbols-outlined text-body-sm text-light-on-surface-variant">open_in_new</span>
+                    </a>
+                  </div>
+                  <div class="pt-gutter-sm border-t border-light-outline-variant/50 flex items-center justify-between gap-gutter-sm">
+                    <span class="font-body text-body-sm text-light-on-surface-variant">Organiser cancellation bond staked</span>
+                    <span class="font-label text-label-lg text-light-primary tabular-nums">{{ money(hero.bond) }}</span>
+                  </div>
                 </div>
-              </div>
+                <router-link :to="'/events/' + hero.id" class="inline-flex items-center justify-center px-gutter-md py-2.5 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-lg hover:bg-light-surface-container-low transition-colors duration-state-change">View this event</router-link>
+              </template>
+              <template v-else>
+                <span class="font-label text-label-sm text-light-on-surface-variant uppercase tracking-wider">Live on Stellar testnet</span>
+                <h2 class="font-headline text-title-lg text-light-primary">{{ heroLoading ? 'Loading the latest event...' : 'No events yet' }}</h2>
+                <p class="font-body text-body-md text-light-on-surface-variant">{{ heroLoading ? 'Reading from the blockchain.' : 'Be the first to host an event. Your booth fees and organiser bond are held by the smart contract.' }}</p>
+                <router-link v-if="!heroLoading" to="/organiser/new" class="inline-flex items-center justify-center px-gutter-md py-2.5 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary transition-colors duration-state-change">Host an event</router-link>
+              </template>
             </article>
           </div>
 
@@ -166,14 +164,7 @@
               <h3 data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary">On-chain trust score</h3>
               <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant text-pretty">Every organiser carries a transparent track record of completed events, cancellations, and disputes—verified directly on Stellar.</p>
             </div>
-            <div class="pt-gutter-md border-t border-light-outline-variant/40 flex flex-wrap items-center gap-gutter-xs">
-              <span class="inline-flex items-center gap-1 text-status-released-text font-label text-label-md">
-                <span class="material-symbols-outlined text-title-md" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">verified_user</span>
-                <span data-design-text-token="label-md">Trusted</span>
-              </span>
-              <span class="text-light-outline-variant" aria-hidden="true">·</span>
-              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant tabular-nums">12 completed · 0 cancelled · 0 disputes</span>
-            </div>
+            <div class="pt-gutter-md border-t border-light-outline-variant/40"><span class="font-label text-label-sm text-light-on-surface-variant">Tracks completed events, cancellations and disputes lost.</span></div>
           </article>
 
           <!-- Feature 3: Tradeable booth reservations -->
@@ -224,5 +215,19 @@
 </template>
 
 <script setup>
+import { ref, onMounted } from 'vue'
 import AppHeader from '../components/AppHeader.vue'
+import { loadEvents, loadEvent } from '../events'
+import { money } from '../chainutil'
+
+// The hero card shows the next real event on the contract, never sample data.
+const hero = ref(null)
+const heroLoading = ref(true)
+onMounted(async () => {
+  try {
+    const now = Date.now() / 1000
+    const next = (await loadEvents()).filter((e) => !e.cancelled && e.eventTime > now).sort((a, b) => a.eventTime - b.eventTime)[0]
+    if (next) hero.value = await loadEvent(next.id)
+  } catch { /* fall back to the empty card */ } finally { heroLoading.value = false }
+})
 </script>

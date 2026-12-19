@@ -1,6 +1,8 @@
 use axum::{
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post, put},
     Json, Router,
 };
@@ -393,6 +395,137 @@ async fn admin_note(
     Ok(Json(row))
 }
 
+// ---------- dispute evidence (photos, short videos, PDFs) ----------
+#[derive(Serialize, FromRow)]
+struct EvidenceMeta {
+    id: i32,
+    booking_id: i32,
+    uploader: String,
+    filename: String,
+    mime: String,
+    size: i32,
+    sha256: String,
+    created: i64,
+}
+
+const MAX_FILES_PER_UPLOADER: i64 = 8;
+const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+const ALLOWED_TYPES: [&str; 8] = [
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "application/pdf",
+];
+
+fn admin_address() -> String {
+    std::env::var("ADMIN_ADDRESS")
+        .unwrap_or_else(|_| "GACANLDJRLMCBE5W7VFRBV5T44ISAZZFJSPRGIP3B6CSTWHVHPJTTNQ6".to_string())
+}
+
+/// The raw file is the request body. The vendor, the event's organiser and the admin may add evidence.
+async fn add_evidence(
+    State(db): State<PgPool>,
+    h: HeaderMap,
+    Path(id): Path<i32>,
+    body: Bytes,
+) -> Res<EvidenceMeta> {
+    let addr = auth(&h, &db).await?;
+    let d = sqlx::query_as::<_, (String, i32)>("SELECT raised_by, event_id FROM disputes WHERE booking_id=$1")
+        .bind(id)
+        .fetch_optional(&db)
+        .await
+        .map_err(ise)?
+        .ok_or((StatusCode::NOT_FOUND, "dispute not found".to_string()))?;
+    let organiser: Option<String> = sqlx::query_scalar::<_, String>("SELECT organiser FROM events WHERE on_chain_id=$1")
+        .bind(d.1)
+        .fetch_optional(&db)
+        .await
+        .map_err(ise)?;
+    let is_organiser = organiser.as_deref() == Some(addr.as_str());
+    if addr != d.0 && addr != admin_address() && !is_organiser {
+        return Err((StatusCode::FORBIDDEN, "not a party to this dispute".to_string()));
+    }
+    if body.is_empty() {
+        return Err(bad("empty file"));
+    }
+    let mime = h
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    if !ALLOWED_TYPES.contains(&mime.as_str()) {
+        return Err(bad("unsupported file type"));
+    }
+    let count: i64 = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM evidence WHERE booking_id=$1 AND uploader=$2")
+        .bind(id)
+        .bind(&addr)
+        .fetch_one(&db)
+        .await
+        .map_err(ise)?;
+    if count >= MAX_FILES_PER_UPLOADER {
+        return Err(bad("too many files"));
+    }
+    let filename: String = h
+        .get("x-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("file")
+        .chars()
+        .take(120)
+        .collect();
+    let mut hasher = Sha256::new();
+    hasher.update(&body);
+    let digest = hasher.finalize();
+    let sha: String = digest[..].iter().map(|b| format!("{:02x}", b)).collect();
+    let row = sqlx::query_as::<_, EvidenceMeta>(
+        "INSERT INTO evidence(booking_id,uploader,filename,mime,size,sha256,data,created)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+         RETURNING id,booking_id,uploader,filename,mime,size,sha256,created",
+    )
+    .bind(id)
+    .bind(&addr)
+    .bind(filename)
+    .bind(mime)
+    .bind(body.len() as i32)
+    .bind(sha)
+    .bind(body.to_vec())
+    .bind(now())
+    .fetch_one(&db)
+    .await
+    .map_err(ise)?;
+    Ok(Json(row))
+}
+
+async fn list_evidence(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<Vec<EvidenceMeta>> {
+    let rows = sqlx::query_as::<_, EvidenceMeta>(
+        "SELECT id,booking_id,uploader,filename,mime,size,sha256,created FROM evidence WHERE booking_id=$1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(&db)
+    .await
+    .map_err(ise)?;
+    Ok(Json(rows))
+}
+
+async fn evidence_file(State(db): State<PgPool>, Path(id): Path<i32>) -> Result<impl IntoResponse, Err> {
+    let (mime, data) = sqlx::query_as::<_, (String, Vec<u8>)>("SELECT mime, data FROM evidence WHERE id=$1")
+        .bind(id)
+        .fetch_optional(&db)
+        .await
+        .map_err(ise)?
+        .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        data,
+    ))
+}
+
 async fn health() -> &'static str {
     "ok"
 }
@@ -424,6 +557,9 @@ async fn main() {
         .route("/disputes", get(list_disputes).post(save_dispute))
         .route("/disputes/{id}", get(get_dispute))
         .route("/disputes/{id}/note", put(admin_note))
+        .route("/disputes/{id}/evidence", get(list_evidence).post(add_evidence))
+        .route("/evidence/{id}/file", get(evidence_file))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .layer(CorsLayer::permissive())
         .with_state(pool);
 

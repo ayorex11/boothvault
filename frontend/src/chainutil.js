@@ -40,6 +40,7 @@ const CONTRACT_ERRORS = {
   11: 'There is nothing to claim.',
   12: 'Organisers cannot book or buy booths at their own events.',
   13: 'You already have a booth at this event. Each wallet can hold one booth per event.',
+  14: 'It is too late to cancel for a refund. You can still list the booking for resale.',
 }
 
 /** Turn wallet, RPC and contract failures into one plain sentence. */

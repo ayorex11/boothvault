@@ -101,7 +101,8 @@
               </div>
             </div>
             <footer class="px-gutter-lg pb-gutter-lg">
-              <router-link v-if="!e.soldOut" :to="'/events/' + e.id" class="w-full inline-flex items-center justify-center px-gutter-md py-2.5 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary transition-colors duration-state-change cursor-pointer">Select booth</router-link>
+              <router-link v-if="e.organiser === wallet.address" to="/organiser" class="w-full inline-flex items-center justify-center px-gutter-md py-2.5 rounded bg-light-primary text-light-on-primary font-label text-label-lg hover:bg-light-primary-container transition-colors duration-state-change cursor-pointer">Manage event</router-link>
+              <router-link v-else-if="!e.soldOut" :to="'/events/' + e.id" class="w-full inline-flex items-center justify-center px-gutter-md py-2.5 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary transition-colors duration-state-change cursor-pointer">Select booth</router-link>
               <router-link v-else to="/marketplace" class="w-full inline-flex items-center justify-center px-gutter-md py-2.5 rounded bg-light-surface-container-low border border-light-outline-variant text-light-primary font-label text-label-lg hover:bg-light-surface-container transition-colors duration-state-change cursor-pointer">See resale booths</router-link>
             </footer>
           </article>
@@ -144,6 +145,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import AppHeader from '../components/AppHeader.vue'
+import { wallet } from '../wallet'
 import { loadEvents, CATEGORIES } from '../events'
 import { money, explainError } from '../chainutil'
 

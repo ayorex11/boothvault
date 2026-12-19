@@ -71,9 +71,10 @@ function rowStatus(e) {
   return ['held', 'Upcoming']
 }
 function bondText(e) {
-  if (e.bond === 0n) return 'No bond'
+  if (e.bondTotal === 0n) return 'No bond'
   if (e.bondClaimed) return 'Returned'
   if ((e.cancelled || timedOut(e)) && e.booked > 0) return 'Paid to vendors'
+  if (e.bondSlashed > 0n) return `${money(e.bond)} left (${money(e.bondSlashed)} paid to vendors)`
   return `Staked (${money(e.bond)})`
 }
 function can(e) {

@@ -2,6 +2,22 @@
 let token = ''
 export const setToken = (t) => { token = t }
 
+/** Upload one file as the raw request body (used for dispute evidence). */
+export async function upload(path, file) {
+  const res = await fetch('/api' + path, {
+    method: 'POST',
+    headers: {
+      'content-type': file.type || 'application/octet-stream',
+      'x-filename': encodeURIComponent(file.name),
+      ...(token ? { authorization: 'Bearer ' + token } : {}),
+    },
+    body: file,
+  })
+  const text = await res.text()
+  if (!res.ok) throw new Error(text || res.statusText)
+  return JSON.parse(text)
+}
+
 export async function api(path, { method = 'GET', body } = {}) {
   const res = await fetch('/api' + path, {
     method,

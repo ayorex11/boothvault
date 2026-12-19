@@ -162,7 +162,7 @@
 
             <div class="rounded-md bg-light-surface-container-low p-gutter-md flex items-center justify-between gap-gutter-sm">
               <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Maximum escrow if all booths sell</span>
-              <span id="calc-max-escrow" data-design-text-token="title-md" class="font-headline text-title-md text-light-primary tabular-nums">1,440.00 USDC</span>
+              <span id="calc-max-escrow" data-design-text-token="title-md" class="font-headline text-title-md text-light-primary tabular-nums">{{ maxEscrow }}</span>
             </div>
 
             <div class="pt-gutter-md border-t border-light-outline-variant/40 flex items-center justify-between gap-gutter-sm">
@@ -190,12 +190,18 @@
               </div>
 
               <div class="flex flex-col gap-1.5">
+                <label for="input-policy" class="font-label text-label-lg text-light-primary">Vendor cancellation policy</label>
+                <select id="input-policy" v-model="f.policy" class="w-full rounded-md bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-2.5 font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-1 focus:ring-light-primary"><option v-for="p in POLICIES" :key="p.id" :value="p.id">{{ p.label }}</option></select>
+                <span class="font-body text-body-sm text-light-on-surface-variant">When a vendor cancels, they get the refund shown above and the rest goes to you. Their booth reopens for someone else.</span>
+              </div>
+
+              <div class="flex flex-col gap-1.5">
                 <label for="input-bond" data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary">Organiser bond amount (USDC)</label>
                 <div class="relative">
                   <input id="input-bond" v-model="f.bond" type="number" step="10" min="0" class="w-full rounded-md bg-light-surface-container-lowest border border-light-outline-variant pl-gutter-md pr-16 py-2.5 font-body text-body-md text-light-on-surface tabular-nums focus:border-light-primary focus:ring-1 focus:ring-light-primary">
                   <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant absolute right-3 top-1/2 -translate-y-1/2">USDC</span>
                 </div>
-                <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Suggested minimum: 200.00 USDC</span>
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">A bigger bond builds more trust. It is returned after a clean event.</span>
               </div>
 
               <div class="rounded-md bg-light-surface-container-low border border-light-outline-variant/60 p-gutter-md flex items-start gap-gutter-md">
@@ -288,10 +294,7 @@
             </div>
 
             <div class="pt-gutter-sm border-t border-light-outline-variant/40 flex items-center justify-between gap-gutter-sm flex-wrap">
-              <span data-component-id="badge-trust-trusted" data-component-type="badge" data-component-variant="trust" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-status-released-bg text-status-released-text">
-                <span class="material-symbols-outlined text-body-md" aria-hidden="true">shield</span>
-                <span data-design-text-token="label-md" class="font-label text-label-md">Trusted</span>
-              </span>
+              <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-light-surface-container-low" :class="myTier.cls"><span class="material-symbols-outlined text-body-md" aria-hidden="true">{{ myTier.icon }}</span><span class="font-label text-label-md">{{ myTier.label }}</span></span>
               <span id="preview-bond" data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant tabular-nums">{{ 'Bond: ' + usd(f.bond) }}</span>
             </div>
           </div>
@@ -324,7 +327,7 @@
 </template>
 
 <script setup>
-import { reactive, ref, computed } from 'vue'
+import { reactive, ref, computed, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import AppHeader from '../components/AppHeader.vue'
 import { wallet, connect } from '../wallet'
@@ -333,7 +336,7 @@ import { api } from '../api'
 import { toUnits, money, explainError } from '../chainutil'
 import { notify } from '../ui'
 import { EXPLORER } from '../config'
-import { CATEGORIES, defaultImage, windowLabel, recordTx } from '../events'
+import { CATEGORIES, POLICIES, defaultImage, windowLabel, recordTx, tierOf } from '../events'
 
 const router = useRouter()
 const step = ref(1)
@@ -346,9 +349,22 @@ const f = reactive({
   price: '10', booths: '5',
   date: soon.toLocaleDateString('sv-SE'),
   time: soon.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
-  window: '120', bond: '20',
+  window: '120', bond: '20', policy: 'flexible',
 })
 
+// What a vendor would see next to your name, based on your real on-chain record.
+const myTier = ref(tierOf({ completed: 0, cancelled: 0, lostDisputes: 0 }))
+async function loadTier() {
+  if (!wallet.address) return
+  try { myTier.value = tierOf(await chain.getStats(wallet.address)) } catch { /* keep the default badge */ }
+}
+onMounted(loadTier)
+watch(() => wallet.address, loadTier)
+// Booth price x number of booths: the most that can ever sit in escrow for this event.
+const maxEscrow = computed(() => {
+  try { return money(toUnits(f.price || '0') * BigInt(Math.max(0, Math.floor(Number(f.booths) || 0)))) } catch { return '—' }
+})
+const policy = computed(() => POLICIES.find((p) => p.id === f.policy) || POLICIES[0])
 const eventTime = computed(() => Math.floor(new Date(`${f.date}T${f.time}`).getTime() / 1000))
 const dateShort = computed(() => (f.date ? new Date(eventTime.value * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'Date'))
 const whenLabel = computed(() => (f.date ? new Date(eventTime.value * 1000).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }) : '—'))
@@ -374,6 +390,7 @@ async function publish() {
     const { hash, value: id } = await chain.createEvent(wallet.address, {
       price: f.price, capacity: Number(f.booths), eventTime: eventTime.value,
       disputeWindow: Number(f.window), bond: f.bond,
+      fullBefore: policy.value.full, halfBefore: policy.value.half,
     })
     await api('/events', { method: 'POST', body: {
       on_chain_id: id, title: f.title.trim(), description: f.description, location: f.location,

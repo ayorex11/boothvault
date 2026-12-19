@@ -4,6 +4,11 @@ import { useRoute } from 'vue-router'
 import AppHeader from '../components/AppHeader.vue'
 import AppFooter from '../components/AppFooter.vue'
 import StatusPill from '../components/StatusPill.vue'
+import EvidenceGallery from '../components/EvidenceGallery.vue'
+import { wallet } from '../wallet'
+import { ADMIN_ADDRESS } from '../config'
+import { ACCEPT, MAX_FILES, MAX_MB, checkFiles, uploadAll } from '../evidence'
+import { notify } from '../ui'
 import { api } from '../api'
 import { loadBookingView } from '../events'
 import { money, explainError } from '../chainutil'
@@ -13,14 +18,29 @@ const id = Number(route.params.id)
 const b = ref(null)
 const dispute = ref(null)
 const msg = ref('Loading dispute from Stellar...')
+const evidence = ref([])
+const adding = ref(false)
 
 onMounted(async () => {
   try {
-    ;[b.value, dispute.value] = await Promise.all([loadBookingView(id), api(`/disputes/${id}`).catch(() => null)])
+    ;[b.value, dispute.value, evidence.value] = await Promise.all([loadBookingView(id), api(`/disputes/${id}`).catch(() => null), api(`/disputes/${id}/evidence`).catch(() => [])])
   } catch (e) { msg.value = explainError(e) }
 })
 
 const open = computed(() => b.value?.status === 'Disputed')
+const isParty = computed(() => !!wallet.address && !!b.value && [b.value.owner, b.value.event.organiser, ADMIN_ADDRESS].includes(wallet.address))
+async function addFiles(ev) {
+  const chosen = Array.from(ev.target.files)
+  ev.target.value = ''
+  const problem = checkFiles(chosen)
+  if (problem) { notify(problem, { type: 'error' }); return }
+  adding.value = true
+  const failed = await uploadAll(id, chosen)
+  adding.value = false
+  if (failed.length) notify(failed.join('; '), { type: 'error' })
+  else notify('Evidence added.', { type: 'success' })
+  evidence.value = await api(`/disputes/${id}/evidence`).catch(() => evidence.value)
+}
 const outcome = computed(() => (b.value?.status === 'Released' ? 'organiser' : b.value?.status === 'Refunded' ? 'vendor' : null))
 const steps = computed(() => [
   { label: 'Dispute raised', note: 'Funds locked in escrow', state: 'done' },
@@ -66,12 +86,23 @@ const steps = computed(() => [
             <span class="font-label text-label-md text-light-on-surface-variant">Vendor's description</span>
             <p class="font-body text-body-md whitespace-pre-line">{{ dispute.reason }}</p>
           </div>
+          <div class="flex flex-col gap-gutter-sm">
+            <div class="flex items-center justify-between gap-gutter-md">
+              <span class="font-label text-label-lg text-light-primary">Evidence ({{ evidence.length }})</span>
+              <label v-if="open && isParty" class="px-3 py-1.5 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-md hover:bg-light-surface-container-low cursor-pointer">
+                {{ adding ? 'Uploading...' : 'Add evidence' }}
+                <input type="file" multiple :accept="ACCEPT" class="sr-only" :disabled="adding" @change="addFiles">
+              </label>
+            </div>
+            <EvidenceGallery :items="evidence" :organiser="b.event.organiser" />
+            <p v-if="!evidence.length" class="font-body text-body-sm text-light-on-surface-variant">No files have been attached yet. Up to {{ MAX_FILES }} files, {{ MAX_MB }} MB each.</p>
+          </div>
           <div v-if="dispute && dispute.admin_note" class="rounded-md bg-status-held-bg/60 border border-status-held-text/20 p-gutter-md flex flex-col gap-1">
             <span class="font-label text-label-md text-status-held-text">Message from the administrator</span>
             <p class="font-body text-body-md text-status-held-text whitespace-pre-line">{{ dispute.admin_note }}</p>
           </div>
           <p v-if="open" class="font-body text-body-sm text-light-on-surface-variant">Your payment stays locked in the smart contract. Nobody can release it, including the organiser, until the administrator rules.</p>
-          <p v-else-if="outcome" class="font-body text-body-md text-light-primary">The administrator ruled in favour of the {{ outcome }}. The decision is recorded on Stellar and cannot be changed.</p>
+          <p v-else-if="outcome" class="font-body text-body-md text-light-primary">The administrator ruled in favour of the {{ outcome }}.<template v-if="outcome === 'vendor'"> The vendor was refunded and received a share of the organiser's bond.</template> The decision is recorded on Stellar and cannot be changed.</p>
         </section>
       </template>
     </main>

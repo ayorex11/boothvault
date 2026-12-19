@@ -3,6 +3,7 @@ import { ref, computed, watch, onMounted } from 'vue'
 import AppHeader from '../components/AppHeader.vue'
 import AppFooter from '../components/AppFooter.vue'
 import ModalShell from '../components/ModalShell.vue'
+import EvidenceGallery from '../components/EvidenceGallery.vue'
 import { wallet, connect } from '../wallet'
 import * as chain from '../chain'
 import { api } from '../api'
@@ -14,6 +15,7 @@ import { ADMIN_ADDRESS } from '../config'
 const bookings = ref([])
 const reasons = ref({})
 const notes = ref({})
+const evidence = ref({})
 const loading = ref(false)
 const loadError = ref('')
 const busy = ref(false)
@@ -29,6 +31,9 @@ async function load() {
     const [all, ds] = await Promise.all([loadBookings(), api('/disputes').catch(() => [])])
     bookings.value = all
     reasons.value = Object.fromEntries(ds.map((d) => [d.booking_id, d]))
+    const open = all.filter((b) => b.status === 'Disputed')
+    const lists = await Promise.all(open.map((b) => api(`/disputes/${b.id}/evidence`).catch(() => [])))
+    evidence.value = Object.fromEntries(open.map((b, i) => [b.id, lists[i]]))
   } catch (e) { loadError.value = explainError(e) } finally { loading.value = false }
 }
 onMounted(load)
@@ -102,6 +107,10 @@ const btn2 = 'px-gutter-md py-2 rounded bg-light-surface-container-lowest text-l
             <span class="font-label text-label-md text-light-on-surface-variant">Vendor's description</span>
             <p class="font-body text-body-md whitespace-pre-line">{{ reasons[b.id]?.reason || 'No written description was saved for this dispute.' }}</p>
           </div>
+          <div v-if="(evidence[b.id] || []).length" class="flex flex-col gap-gutter-sm">
+            <span class="font-label text-label-md text-light-on-surface-variant">Evidence ({{ evidence[b.id].length }})</span>
+            <EvidenceGallery :items="evidence[b.id]" :organiser="b.event.organiser" />
+          </div>
           <div class="flex flex-col gap-1.5">
             <label :for="'note-' + b.id" class="font-label text-label-lg text-light-primary">Message to the parties (optional)</label>
             <textarea :id="'note-' + b.id" v-model="notes[b.id]" rows="2" placeholder="Explain your decision. The vendor will see this." class="w-full rounded-md bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-2 font-body text-body-md focus:border-light-primary focus:ring-1 focus:ring-light-primary"></textarea>
@@ -117,7 +126,7 @@ const btn2 = 'px-gutter-md py-2 rounded bg-light-surface-container-lowest text-l
 
     <ModalShell v-if="deciding" :title="deciding.payOrganiser ? 'Pay the organiser?' : 'Refund the vendor?'" :subtitle="deciding.b.event.title" icon="gavel" tone="warn" @close="deciding = null">
       <div class="rounded-md bg-status-disputed-bg/60 border border-status-disputed-text/25 p-gutter-md">
-        <p class="font-body text-body-md text-status-disputed-text">{{ money(deciding.b.amount) }} will be sent to the {{ deciding.payOrganiser ? 'organiser' : 'vendor' }}. This decision is final and recorded on Stellar.<template v-if="!deciding.payOrganiser"> It also counts as a lost dispute on the organiser's record.</template></p>
+        <p class="font-body text-body-md text-status-disputed-text">{{ money(deciding.b.amount) }} will be sent to the {{ deciding.payOrganiser ? 'organiser' : 'vendor' }}.<template v-if="!deciding.payOrganiser"> The vendor also receives {{ money(deciding.b.event.bondShare) }} from the organiser's bond, and it counts as a lost dispute on their record.</template> This decision is final and recorded on Stellar.</p>
       </div>
       <template #actions>
         <button type="button" :class="btn2" @click="deciding = null">Cancel</button>

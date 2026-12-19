@@ -27,6 +27,7 @@ pub enum Error {
     NothingToClaim = 11,
     SelfDealing = 12,
     AlreadyBooked = 13,
+    TooLate = 14,
 }
 
 #[contracttype]
@@ -52,7 +53,13 @@ pub struct Event {
     pub booked: u32,
     pub event_time: u64,
     pub dispute_window: u64,
+    /// A vendor who cancels at least this many seconds before the event gets 100% back.
+    pub full_refund_before: u64,
+    /// ...and at least this many seconds before, 50% back. Later than that, no cancelling.
+    pub half_refund_before: u64,
     pub bond: i128,
+    /// Part of the bond already paid to vendors who won disputes.
+    pub bond_slashed: i128,
     pub bond_claimed: bool,
     pub cancelled: bool,
     pub completed: bool,
@@ -78,6 +85,7 @@ pub enum BookingStatus {
     Disputed,
     Released,
     Refunded,
+    Cancelled,
 }
 
 #[contracttype]
@@ -89,6 +97,8 @@ pub struct Booking {
     pub status: BookingStatus,
     pub listed: bool,
     pub ask: i128,
+    /// Amount paid back to the owner if they cancelled the booking themselves.
+    pub refund: i128,
 }
 
 // ---- Events for the backend indexer ----
@@ -169,6 +179,14 @@ pub struct Sold {
     pub seller: Address,
     pub buyer: Address,
     pub price: i128,
+}
+
+#[contractevent]
+pub struct BookingCancelled {
+    #[topic]
+    pub booking_id: u32,
+    pub refund: i128,
+    pub fee: i128,
 }
 
 #[contractevent]
@@ -273,10 +291,12 @@ impl EscrowContract {
         event_time: u64,
         dispute_window: u64,
         bond: i128,
+        full_refund_before: u64,
+        half_refund_before: u64,
     ) -> u32 {
         organiser.require_auth();
         env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
-        if price <= 0 || capacity == 0 || dispute_window == 0 || bond < 0 {
+        if price <= 0 || capacity == 0 || dispute_window == 0 || bond < 0 || half_refund_before > full_refund_before {
             panic_with_error!(&env, Error::InvalidInput);
         }
         if event_time <= env.ledger().timestamp() {
@@ -293,7 +313,10 @@ impl EscrowContract {
             booked: 0,
             event_time,
             dispute_window,
+            full_refund_before,
+            half_refund_before,
             bond,
+            bond_slashed: 0,
             bond_claimed: false,
             cancelled: false,
             completed: false,
@@ -341,6 +364,7 @@ impl EscrowContract {
             status: BookingStatus::Held,
             listed: false,
             ask: 0,
+            refund: 0,
         };
         save_booking(&env, booking_id, &b);
         take_slot(&env, event_id, &b.owner);
@@ -394,6 +418,50 @@ impl EscrowContract {
             save_stats(&env, &e.organiser, &s);
         }
         Completed { event_id }.publish(&env);
+    }
+
+    /// The booking owner cancels before the event. How much comes back depends on
+    /// how early: full, half, or not at all (then they can resell instead). Any part
+    /// not refunded is paid to the organiser as a cancellation fee. The booth is freed.
+    pub fn cancel_booking(env: Env, booking_id: u32) {
+        let mut b = load_booking(&env, booking_id);
+        b.owner.require_auth();
+        if b.status != BookingStatus::Held {
+            panic_with_error!(&env, Error::WrongStatus);
+        }
+        let mut e = load_event(&env, b.event_id);
+        if e.cancelled {
+            panic_with_error!(&env, Error::EventCancelled);
+        }
+        let now = env.ledger().timestamp();
+        if now >= e.event_time {
+            panic_with_error!(&env, Error::WindowClosed);
+        }
+        let remaining = e.event_time - now;
+        let refund = if remaining >= e.full_refund_before {
+            b.amount
+        } else if remaining >= e.half_refund_before {
+            b.amount / 2
+        } else {
+            panic_with_error!(&env, Error::TooLate)
+        };
+        let fee = b.amount - refund;
+        let tc = token_client(&env);
+        let contract = env.current_contract_address();
+        if refund > 0 {
+            tc.transfer(&contract, &b.owner, &refund);
+        }
+        if fee > 0 {
+            tc.transfer(&contract, &e.organiser, &fee);
+        }
+        e.booked -= 1;
+        save_event(&env, b.event_id, &e);
+        b.status = BookingStatus::Cancelled;
+        b.refund = refund;
+        b.listed = false;
+        b.ask = 0;
+        save_booking(&env, booking_id, &b);
+        BookingCancelled { booking_id, refund, fee }.publish(&env);
     }
 
     /// Current booking owner disputes during the window. Funds stay locked.
@@ -483,7 +551,11 @@ impl EscrowContract {
             token_client(&env).transfer(&contract, &e.organiser, &b.amount);
             b.status = BookingStatus::Released;
         } else {
-            token_client(&env).transfer(&contract, &b.owner, &b.amount);
+            // The vendor wins: refund plus an equal share of the organiser's bond.
+            let left = e.bond - e.bond_slashed;
+            let share = if bond_share(&e) < left { bond_share(&e) } else { left };
+            e.bond_slashed += share;
+            token_client(&env).transfer(&contract, &b.owner, &(b.amount + share));
             b.status = BookingStatus::Refunded;
             let mut s = load_stats(&env, &e.organiser);
             s.lost_disputes += 1;
@@ -499,7 +571,8 @@ impl EscrowContract {
     pub fn reclaim_bond(env: Env, event_id: u32) {
         let mut e = load_event(&env, event_id);
         e.organiser.require_auth();
-        if e.bond <= 0 || e.bond_claimed {
+        let back = e.bond - e.bond_slashed;
+        if back <= 0 || e.bond_claimed {
             panic_with_error!(&env, Error::NothingToClaim);
         }
         let now = env.ledger().timestamp();
@@ -513,10 +586,10 @@ impl EscrowContract {
         if !ok {
             panic_with_error!(&env, Error::NotYet);
         }
-        token_client(&env).transfer(&env.current_contract_address(), &e.organiser, &e.bond);
+        token_client(&env).transfer(&env.current_contract_address(), &e.organiser, &back);
         e.bond_claimed = true;
         save_event(&env, event_id, &e);
-        BondReclaimed { event_id, amount: e.bond }.publish(&env);
+        BondReclaimed { event_id, amount: back }.publish(&env);
     }
 
     // ---- tradeable bookings ----

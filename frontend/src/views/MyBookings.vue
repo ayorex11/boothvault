@@ -8,7 +8,7 @@ import ModalShell from '../components/ModalShell.vue'
 import { wallet, connect } from '../wallet'
 import * as chain from '../chain'
 import { api } from '../api'
-import { loadBookings } from '../events'
+import { loadBookings, refundTier } from '../events'
 import { act } from '../actions'
 import { money, toUnits, explainError } from '../chainutil'
 import { EXPLORER } from '../config'
@@ -17,6 +17,8 @@ import { useNow } from '../useNow'
 const now = useNow()
 const bookings = ref([])
 const txs = ref([])
+const disputes = ref({})
+const cancelFor = ref(null)
 const loading = ref(false)
 const loadError = ref('')
 const busy = ref(false)
@@ -27,9 +29,10 @@ async function load() {
   loading.value = true
   loadError.value = ''
   try {
-    const [all, mine] = await Promise.all([loadBookings(), api('/me/tx').catch(() => [])])
+    const [all, mine, ds] = await Promise.all([loadBookings(), api('/me/tx').catch(() => []), api('/disputes').catch(() => [])])
     bookings.value = all.filter((b) => b.owner === wallet.address).sort((a, b) => b.id - a.id)
     txs.value = mine
+    disputes.value = Object.fromEntries(ds.map((d) => [d.booking_id, d]))
   } catch (e) {
     loadError.value = explainError(e)
   } finally {
@@ -42,15 +45,19 @@ watch(() => wallet.address, load)
 const sum = (list) => list.reduce((t, b) => t + b.amount, 0n)
 const inEscrow = computed(() => bookings.value.filter((b) => ['Held', 'Disputed'].includes(b.status)))
 const released = computed(() => bookings.value.filter((b) => b.status === 'Released'))
-const refunded = computed(() => bookings.value.filter((b) => b.status === 'Refunded'))
+const refunded = computed(() => bookings.value.filter((b) => ['Refunded', 'Cancelled'].includes(b.status)))
+const refundedSum = computed(() => refunded.value.reduce((t, b) => t + (b.status === 'Cancelled' ? b.refund : b.amount), 0n))
 
 function pill(b) {
   if (b.status === 'Disputed') return 'disputed'
   if (b.status === 'Released') return 'released'
   if (b.status === 'Refunded') return 'refunded'
+  if (b.status === 'Cancelled') return 'cancelled'
   if (b.event.cancelled) return 'cancelled'
   return b.listed ? 'resale' : 'held'
 }
+
+const pillLabel = (b) => (b.status === 'Cancelled' ? 'Cancelled by you' : '')
 
 function can(b) {
   const e = b.event
@@ -62,6 +69,7 @@ function can(b) {
     dispute: held && e.completed && now.value < windowEnd,
     release: held && e.completed && now.value >= windowEnd,
     refund: held && (e.cancelled || (!e.completed && now.value > e.eventTime + e.windowSecs)),
+    cancel: held && !e.cancelled && refundTier(e, now.value) !== null,
   }
 }
 
@@ -69,17 +77,21 @@ function steps(b) {
   const e = b.event
   const started = e.cancelled || now.value >= e.eventTime
   const windowEnd = e.completedAt + e.windowSecs
-  const closed = b.status === 'Released' || b.status === 'Refunded'
+  const closed = ['Released', 'Refunded', 'Cancelled'].includes(b.status)
+  const byYou = b.status === 'Cancelled'
   return [
     { label: 'Booked', state: 'done' },
-    { label: e.cancelled ? 'Cancelled' : 'Event day', state: started ? 'done' : 'active' },
-    { label: 'Dispute window', state: e.cancelled ? 'idle' : e.completed ? (now.value < windowEnd ? 'active' : 'done') : 'idle' },
-    { label: b.status === 'Refunded' ? 'Refunded' : 'Released', state: closed ? 'done' : 'idle' },
+    { label: e.cancelled ? 'Cancelled' : 'Event day', state: byYou ? 'idle' : started ? 'done' : 'active' },
+    { label: 'Dispute window', state: byYou || e.cancelled ? 'idle' : e.completed ? (closed || now.value >= windowEnd ? 'done' : 'active') : 'idle' },
+    { label: b.status === 'Refunded' ? 'Refunded' : byYou ? 'Cancelled' : 'Released', state: closed ? 'done' : 'idle' },
   ]
 }
 
 function hint(b) {
   const e = b.event
+  if (b.status === 'Cancelled') return `You cancelled this booking and received ${money(b.refund)}. The booth was released for someone else.`
+  if (b.status === 'Refunded' && disputes.value[b.id]) return 'An administrator ruled in your favour. You were refunded, plus a share of the organiser’s bond.'
+  if (b.status === 'Released' && disputes.value[b.id]) return 'An administrator ruled in favour of the organiser.'
   if (b.status === 'Disputed') return 'Your payment is locked until an administrator decides.'
   if (b.status === 'Held' && e.cancelled) return 'The organiser cancelled. Claim your refund plus your share of their bond.'
   if (b.status === 'Held' && !e.completed && now.value >= e.eventTime) {
@@ -97,7 +109,7 @@ function txFor(b) {
   const t = txs.value.find((x) => x.booking_id === b.id)
   return t ? { url: `${EXPLORER}/tx/${t.tx_hash}`, short: `${t.tx_hash.slice(0, 4)}...${t.tx_hash.slice(-4)}` } : { url: `${EXPLORER}/contract/${b.owner}`, short: 'account' }
 }
-const kindLabel = { create_event: 'Created event', book: 'Booked a booth', release: 'Released payment', refund: 'Claimed refund', raise_dispute: 'Raised dispute', list_booking: 'Listed for resale', delist_booking: 'Removed listing', buy_booking: 'Bought a booking', confirm_completion: 'Confirmed event', cancel_event: 'Cancelled event', reclaim_bond: 'Reclaimed bond', resolve: 'Resolved dispute' }
+const kindLabel = { cancel_booking: 'Cancelled a booking', create_event: 'Created event', book: 'Booked a booth', release: 'Released payment', refund: 'Claimed refund', raise_dispute: 'Raised dispute', list_booking: 'Listed for resale', delist_booking: 'Removed listing', buy_booking: 'Bought a booking', confirm_completion: 'Confirmed event', cancel_event: 'Cancelled event', reclaim_bond: 'Reclaimed bond', resolve: 'Resolved dispute' }
 
 async function run(fn, meta) {
   busy.value = true
@@ -128,6 +140,17 @@ async function doList() {
   if (await run(() => chain.listBooking(wallet.address, b.id, price), { kind: 'list_booking', eventId: b.eventId, bookingId: b.id, ok: 'Booking listed on the marketplace.' })) resale.value = null
 }
 
+const cancelRefund = computed(() => {
+  const b = cancelFor.value
+  if (!b) return 0n
+  const t = refundTier(b.event, now.value)
+  return t === 1 ? b.amount : t === 0.5 ? b.amount / 2n : 0n
+})
+async function doCancel() {
+  const b = cancelFor.value
+  if (await run(() => chain.cancelBooking(wallet.address, b.id), { kind: 'cancel_booking', eventId: b.eventId, bookingId: b.id, ok: 'Booking cancelled. Your refund is on its way to your wallet.' })) cancelFor.value = null
+}
+
 const btn2 = 'px-gutter-md py-2 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-lg hover:bg-light-surface-container-low transition-colors duration-state-change cursor-pointer disabled:opacity-50'
 const btn1 = 'px-gutter-md py-2 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary transition-colors duration-state-change cursor-pointer disabled:opacity-50'
 </script>
@@ -147,7 +170,7 @@ const btn1 = 'px-gutter-md py-2 rounded bg-accent text-on-accent font-label text
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-gutter-md">
           <StatCard label="Total in escrow" icon="lock" icon-class="text-status-held-text" :value="money(sum(inEscrow))" :sub="`Across ${inEscrow.length} active booking${inEscrow.length === 1 ? '' : 's'}`" />
           <StatCard label="Released to organisers" icon="check_circle" icon-class="text-status-released-text" :value="money(sum(released))" :sub="`${released.length} completed booking${released.length === 1 ? '' : 's'}`" />
-          <StatCard label="Refunded" icon="replay" icon-class="text-status-refunded-text" :value="money(sum(refunded))" :sub="`${refunded.length} refunded booking${refunded.length === 1 ? '' : 's'}`" />
+          <StatCard label="Refunded" icon="replay" icon-class="text-status-refunded-text" :value="money(refundedSum)" :sub="`${refunded.length} refunded booking${refunded.length === 1 ? '' : 's'}`" />
         </div>
       </section>
 
@@ -175,7 +198,7 @@ const btn1 = 'px-gutter-md py-2 rounded bg-accent text-on-accent font-label text
               <div class="flex flex-col gap-1">
                 <div class="flex flex-wrap items-center gap-gutter-sm">
                   <router-link :to="'/events/' + b.eventId" class="font-headline text-title-lg text-light-primary hover:underline">{{ b.event.title }}</router-link>
-                  <StatusPill :kind="pill(b)" />
+                  <StatusPill :kind="pill(b)" :label="pillLabel(b)" />
                 </div>
                 <p class="font-body text-body-sm text-light-on-surface-variant">{{ b.event.dateShort }} · Booking #{{ b.id }}<template v-if="b.listed"> · Asking {{ money(b.ask) }}</template></p>
               </div>
@@ -208,8 +231,9 @@ const btn1 = 'px-gutter-md py-2 rounded bg-accent text-on-accent font-label text
               <p v-if="hint(b)" class="font-body text-body-sm text-light-on-surface-variant">{{ hint(b) }}</p>
             </div>
 
-            <footer v-if="b.status === 'Disputed' || can(b).resale || can(b).delist || can(b).dispute || can(b).release || can(b).refund" class="pt-gutter-sm border-t border-light-outline-variant/40 flex flex-wrap items-center justify-end gap-gutter-sm">
-              <router-link v-if="b.status === 'Disputed'" :to="'/bookings/' + b.id + '/dispute/status'" :class="btn2">View dispute</router-link>
+            <footer v-if="disputes[b.id] || b.status === 'Disputed' || can(b).cancel || can(b).resale || can(b).delist || can(b).dispute || can(b).release || can(b).refund" class="pt-gutter-sm border-t border-light-outline-variant/40 flex flex-wrap items-center justify-end gap-gutter-sm">
+              <router-link v-if="disputes[b.id] || b.status === 'Disputed'" :to="'/bookings/' + b.id + '/dispute/status'" :class="btn2">View dispute</router-link>
+              <button v-if="can(b).cancel" type="button" :class="btn2" :disabled="busy" @click="cancelFor = b">Cancel booking</button>
               <button v-if="can(b).refund" type="button" :class="btn1" :disabled="busy" @click="doRefund(b)">Claim refund</button>
               <button v-if="can(b).release" type="button" :class="btn1" :disabled="busy" @click="doRelease(b)">Release to organiser</button>
               <button v-if="can(b).resale" type="button" :class="btn2" :disabled="busy" @click="resale = { b, price: '' }">List for resale</button>
@@ -250,5 +274,17 @@ const btn1 = 'px-gutter-md py-2 rounded bg-accent text-on-accent font-label text
       </template>
     </ModalShell>
 
+    <ModalShell v-if="cancelFor" title="Cancel this booking?" :subtitle="cancelFor.event.title" icon="event_busy" tone="warn" @close="cancelFor = null">
+      <div class="rounded-md bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-sm">
+        <div class="flex items-center justify-between"><span class="font-body text-body-sm text-light-on-surface-variant">You paid</span><span class="font-label text-label-lg tabular-nums">{{ money(cancelFor.amount) }}</span></div>
+        <div class="flex items-center justify-between"><span class="font-body text-body-sm text-light-on-surface-variant">Cancellation fee to the organiser</span><span class="font-label text-label-lg tabular-nums">{{ money(cancelFor.amount - cancelRefund) }}</span></div>
+        <div class="pt-gutter-sm border-t border-light-outline-variant/50 flex items-center justify-between"><span class="font-label text-label-lg text-light-primary">You get back</span><span class="font-headline text-title-md tabular-nums">{{ money(cancelRefund) }}</span></div>
+      </div>
+      <p class="font-body text-body-sm text-light-on-surface-variant">Policy: {{ cancelFor.event.policyLabel }}. Your booth reopens for someone else, and you will not be able to book this event again. If you would rather recover more, you can list the booking for resale instead.</p>
+      <template #actions>
+        <button type="button" :class="btn2" @click="cancelFor = null">Keep booking</button>
+        <button type="button" :class="btn1" :disabled="busy" @click="doCancel">{{ busy ? 'Waiting for wallet...' : 'Cancel booking' }}</button>
+      </template>
+    </ModalShell>
   </div>
 </template>

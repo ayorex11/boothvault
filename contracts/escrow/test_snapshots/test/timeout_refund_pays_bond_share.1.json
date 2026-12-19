@@ -118,6 +118,12 @@
                 },
                 {
                   "i128": "200"
+                },
+                {
+                  "u64": "500"
+                },
+                {
+                  "u64": "200"
                 }
               ]
             }
@@ -409,6 +415,14 @@
                   },
                   {
                     "key": {
+                      "symbol": "refund"
+                    },
+                    "val": {
+                      "i128": "0"
+                    }
+                  },
+                  {
+                    "key": {
                       "symbol": "status"
                     },
                     "val": {
@@ -465,6 +479,14 @@
                   },
                   {
                     "key": {
+                      "symbol": "bond_slashed"
+                    },
+                    "val": {
+                      "i128": "0"
+                    }
+                  },
+                  {
+                    "key": {
                       "symbol": "booked"
                     },
                     "val": {
@@ -517,6 +539,22 @@
                     },
                     "val": {
                       "u64": "2000"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "full_refund_before"
+                    },
+                    "val": {
+                      "u64": "500"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "half_refund_before"
+                    },
+                    "val": {
+                      "u64": "200"
                     }
                   },
                   {

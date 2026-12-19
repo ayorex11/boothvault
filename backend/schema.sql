@@ -30,3 +30,13 @@ CREATE TABLE IF NOT EXISTS disputes (
   reason TEXT NOT NULL DEFAULT '',
   admin_note TEXT NOT NULL DEFAULT '',
   created BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS evidence (
+  id SERIAL PRIMARY KEY,
+  booking_id INT NOT NULL,
+  uploader TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INT NOT NULL,
+  sha256 TEXT NOT NULL,
+  data BYTEA NOT NULL,
+  created BIGINT NOT NULL);
