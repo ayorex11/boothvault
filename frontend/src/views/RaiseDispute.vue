@@ -1,175 +1,103 @@
-<!-- Ported from Stitch: boothvault_raise_a_dispute -->
+<script setup>
+import { ref, computed, onMounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import AppHeader from '../components/AppHeader.vue'
+import AppFooter from '../components/AppFooter.vue'
+import { wallet, connect } from '../wallet'
+import * as chain from '../chain'
+import { api } from '../api'
+import { loadBookingView } from '../events'
+import { act } from '../actions'
+import { money, explainError } from '../chainutil'
+import { useNow } from '../useNow'
+
+const route = useRoute()
+const router = useRouter()
+const id = Number(route.params.id)
+const now = useNow(1000)
+const b = ref(null)
+const msg = ref('Loading booking from Stellar...')
+const reason = ref('')
+const busy = ref(false)
+const chips = ['Booth was not as described', 'Power or utilities missing', 'Event did not run as promised', 'Low footfall compared with the promise']
+
+onMounted(async () => {
+  try { b.value = await loadBookingView(id) } catch (e) { msg.value = explainError(e) }
+})
+
+const windowEnd = computed(() => (b.value ? b.value.event.completedAt + b.value.event.windowSecs : 0))
+const left = computed(() => Math.max(0, Math.floor(windowEnd.value - now.value)))
+const countdown = computed(() => {
+  const s = left.value
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60
+  return h ? `${h}h ${m}m left` : m ? `${m}m ${sec}s left` : `${sec}s left`
+})
+const problem = computed(() => {
+  if (!b.value) return ''
+  if (wallet.address && b.value.owner !== wallet.address) return 'Only the current owner of this booking can dispute it.'
+  if (b.value.status !== 'Held') return 'This booking can no longer be disputed.'
+  if (!b.value.event.completed) return 'The organiser has not confirmed the event yet, so there is nothing to dispute.'
+  if (left.value <= 0) return 'The dispute window has closed.'
+  return ''
+})
+const ready = computed(() => !problem.value && reason.value.trim().length >= 10)
+
+async function submit() {
+  if (!wallet.address) { await connect(); if (!wallet.address) return }
+  busy.value = true
+  const r = await act(() => chain.raiseDispute(wallet.address, id), { kind: 'raise_dispute', eventId: b.value.eventId, bookingId: id, ok: 'Dispute raised. Your funds stay locked.' })
+  if (r) {
+    await api('/disputes', { method: 'POST', body: { booking_id: id, event_id: b.value.eventId, reason: reason.value.trim() } }).catch((e) => console.error('[dispute text]', e))
+    router.push(`/bookings/${id}/dispute/status`)
+  }
+  busy.value = false
+}
+</script>
+
 <template>
-<div class="min-h-screen flex flex-col">
-
-    <!-- Top Navigation Bar (Shared App Shell) -->
+  <div class="min-h-screen flex flex-col bg-light-surface text-light-on-surface font-body">
     <AppHeader />
-
-    <main id="top" class="flex-1 max-w-7xl w-full mx-auto px-5 md:px-page-x py-section-sm md:py-12 flex flex-col gap-gutter-xl">
-
-      <!-- Breadcrumb & Page Header -->
-      <div class="flex flex-col gap-gutter-sm">
-        <router-link to="/bookings" class="inline-flex items-center gap-1.5 text-light-on-surface-variant hover:text-light-primary transition-colors duration-state-change w-fit">
-          <span class="material-symbols-outlined text-body-md" aria-hidden="true">arrow_back</span>
-          <span data-design-text-token="label-md" class="font-label text-label-md">Back to My Bookings</span>
-        </router-link>
-
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-md">
-          <div class="flex flex-col gap-gutter-xs">
-            <h1 data-design-text-token="headline-lg" class="font-headline text-headline-lg-mobile md:text-headline-lg text-light-primary text-balance">Raise a dispute</h1>
-            <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant max-w-prose">Tell us what went wrong with your booth so our team can review the booking before funds are released.</p>
-          </div>
-
-          <!-- Dispute Window Countdown Badge -->
-          <div role="status" class="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-status-disputed-bg text-status-disputed-text border border-status-disputed-text/20 shrink-0 w-fit">
-            <span class="material-symbols-outlined text-title-md" aria-hidden="true">schedule</span>
-            <span data-design-text-token="label-lg" class="font-label text-label-lg tabular-nums">1h 42m left to dispute</span>
-          </div>
+    <main class="flex-1 max-w-3xl w-full mx-auto px-5 md:px-page-x py-section-sm md:py-12 flex flex-col gap-gutter-lg">
+      <router-link to="/bookings" class="inline-flex items-center gap-1 font-label text-label-lg text-light-on-surface-variant hover:text-light-primary">
+        <span class="material-symbols-outlined text-title-md" aria-hidden="true">arrow_back</span>Back to my bookings
+      </router-link>
+      <p v-if="!b" class="py-12 text-center text-light-on-surface-variant">{{ msg }}</p>
+      <template v-else>
+        <div class="flex flex-col gap-gutter-xs">
+          <h1 class="font-headline text-headline-lg-mobile md:text-headline-lg text-light-primary">Raise a dispute</h1>
+          <p class="font-body text-body-md text-light-on-surface-variant">Tell us what went wrong. Your payment stays locked until an administrator decides.</p>
         </div>
-      </div>
 
-      <!-- Two-Column Layout: Dispute Form (Left) + Booking Summary (Right) -->
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-gutter-xl items-start">
-
-        <!-- Left Column: Dispute Form -->
-        <section aria-labelledby="dispute-form-heading" class="lg:col-span-7 bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] flex flex-col gap-gutter-lg">
-          <div class="flex flex-col gap-1">
-            <h2 id="dispute-form-heading" data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary">Describe the problem</h2>
-            <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant text-balance">The dispute window closes Nov 7, 2026 at 8:00 PM.</p>
+        <section class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg flex flex-wrap items-center justify-between gap-gutter-md">
+          <div class="flex flex-col gap-0.5">
+            <span class="font-headline text-title-lg text-light-primary">{{ b.event.title }}</span>
+            <span class="font-body text-body-sm text-light-on-surface-variant">Booking #{{ b.id }} · {{ b.event.dateShort }}</span>
           </div>
-
-          <!-- Quick Issue Chips -->
-          <div class="flex flex-col gap-gutter-sm">
-            <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Common issues (optional)</span>
-            <div class="flex flex-wrap gap-gutter-sm" role="group" aria-label="Select common issue">
-              <button type="button" onclick="selectIssue(this, &#39;No power or utilities at assigned booth&#39;)" class="issue-chip px-3 py-1.5 rounded-full bg-light-surface-container-low border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change cursor-pointer">
-                <span data-design-text-token="label-md" class="font-label text-label-md">Missing utilities</span>
-              </button>
-              <button type="button" onclick="selectIssue(this, &#39;Assigned booth space was unavailable&#39;)" class="issue-chip px-3 py-1.5 rounded-full bg-light-surface-container-low border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change cursor-pointer">
-                <span data-design-text-token="label-md" class="font-label text-label-md">Booth unavailable</span>
-              </button>
-              <button type="button" onclick="selectIssue(this, &#39;Event closed or ended early without notice&#39;)" class="issue-chip px-3 py-1.5 rounded-full bg-light-surface-container-low border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change cursor-pointer">
-                <span data-design-text-token="label-md" class="font-label text-label-md">Ended early</span>
-              </button>
-              <button type="button" onclick="selectIssue(this, &#39;Other issue with the event or organiser&#39;)" class="issue-chip px-3 py-1.5 rounded-full bg-light-surface-container-low border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change cursor-pointer">
-                <span data-design-text-token="label-md" class="font-label text-label-md">Other</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Problem Description Textarea -->
-          <div class="flex flex-col gap-gutter-sm">
-            <label for="dispute-reason" data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary">What happened?</label>
-            <textarea id="dispute-reason" rows="5" placeholder="Explain what happened at the market (for example, your assigned booth wasn&#39;t available, utilities were missing, or the event closed early)..." class="w-full rounded-md bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-3 font-body text-body-md text-light-on-surface placeholder:text-light-on-surface-variant/70 focus:border-light-primary focus:ring-1 focus:ring-light-primary"></textarea>
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Include booth number, time, and any messages from the organiser.</span>
-            </div>
-          </div>
-
-          <!-- Escrow Lock Explanation Callout -->
-          <div class="rounded-md bg-light-surface-container-low border border-light-outline-variant/60 p-gutter-md flex items-start gap-gutter-md">
-            <div class="w-10 h-10 rounded-full bg-status-held-bg text-status-held-text flex items-center justify-center shrink-0">
-              <span class="material-symbols-outlined text-title-md" aria-hidden="true">lock</span>
-            </div>
-            <div class="flex flex-col gap-1">
-              <p data-design-text-token="title-md" class="font-headline text-title-md text-light-primary">Your payment stays locked until an administrator decides</p>
-              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Opening a dispute pauses the automatic payout on Stellar. A BoothVault administrator will review your statement and the event record before releasing or refunding your 95.00 USDC.</p>
-            </div>
-          </div>
-
-          <!-- Form Actions -->
-          <div class="pt-gutter-sm border-t border-light-outline-variant/40 flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-gutter-sm">
-            <a href="#my-bookings" class="inline-flex items-center justify-center px-gutter-lg py-2.5 rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant font-label text-label-lg hover:bg-light-surface-container-low transition-colors duration-state-change">
-              <span data-design-text-token="label-lg">Cancel</span>
-            </a>
-            <button id="submit-dispute-btn" type="button" onclick="submitDispute()" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-xl py-2.5 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary active:scale-[0.99] transition-colors duration-state-change cursor-pointer">
-              <span class="material-symbols-outlined text-title-md" aria-hidden="true">gavel</span>
-              <span data-design-text-token="label-lg">Submit dispute</span>
-            </button>
+          <div class="flex flex-col items-end gap-0.5">
+            <span class="font-headline text-title-lg tabular-nums">{{ money(b.amount) }}</span>
+            <span v-if="!problem" class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-status-disputed-bg text-status-disputed-text font-label text-label-md tabular-nums">
+              <span class="material-symbols-outlined text-body-md" aria-hidden="true">timer</span>{{ countdown }}
+            </span>
           </div>
         </section>
 
-        <!-- Right Column: Booking Summary -->
-        <aside aria-labelledby="booking-summary-heading" class="lg:col-span-5 bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] flex flex-col gap-gutter-lg">
-          <div class="flex items-center justify-between gap-gutter-sm">
-            <h2 id="booking-summary-heading" data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary">Booking summary</h2>
-            <!-- COMPONENT: badge-status-held -->
-            <span data-component-id="badge-status-held" data-component-type="badge" data-component-variant="status" role="status" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-status-held-bg text-status-held-text font-label text-label-md">
-              <span class="w-1.5 h-1.5 rounded-full bg-status-held-text" aria-hidden="true"></span>
-              <span data-design-text-token="label-md">Held</span>
-            </span>
-          </div>
+        <div v-if="problem" class="rounded-lg bg-status-disputed-bg/60 border border-status-disputed-text/25 p-gutter-md font-body text-body-md text-status-disputed-text">{{ problem }}</div>
 
-          <!-- Event Preview -->
-          <div class="flex items-center gap-gutter-md">
-            <img src="/images/event-4.webp" alt="Fremont Vintage &amp; Vinyl outdoor market" class="w-20 h-20 rounded-md object-cover shrink-0 border border-light-outline-variant/40">
-            <div class="flex flex-col gap-1 min-w-0">
-              <h3 data-design-text-token="title-md" class="font-headline text-title-md text-light-primary">Fremont Vintage &amp; Vinyl</h3>
-              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Nov 7, 2026 · Fremont Sunday Lot</p>
-              <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Booth #14 · Corner 10x10</p>
-            </div>
+        <section class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg flex flex-col gap-gutter-md">
+          <div class="flex flex-wrap gap-gutter-sm">
+            <button v-for="c in chips" :key="c" type="button" class="px-3 py-1.5 rounded-full bg-light-surface-container-low border border-light-outline-variant/70 font-label text-label-md text-light-primary hover:bg-light-surface-container cursor-pointer" @click="reason = reason ? reason + ' ' + c + '.' : c + '.'">{{ c }}</button>
           </div>
-
-          <!-- Payment & Stellar Proof -->
-          <div class="rounded-md bg-light-surface-container-low p-gutter-md flex flex-col gap-gutter-sm">
-            <div class="flex items-center justify-between gap-gutter-sm">
-              <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Amount in escrow</span>
-              <span data-design-text-token="title-lg" class="font-headline text-title-lg text-light-primary tabular-nums">95.00 USDC</span>
-            </div>
-            <div class="pt-gutter-sm border-t border-light-outline-variant/50 flex items-center justify-between gap-gutter-sm flex-wrap">
-              <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Escrow contract</span>
-              <a href="#tx-1" data-component-id="chip-stellar-verified" data-component-type="chip" data-component-variant="assist" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-light-surface-container-lowest border border-light-outline-variant/70 text-light-primary hover:bg-light-surface-container transition-colors duration-state-change">
-                <span class="material-symbols-outlined text-body-md text-status-released-text" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">check_circle</span>
-                <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary">Verified on Stellar</span>
-                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">4c8e...20b1</span>
-                <span class="material-symbols-outlined text-body-sm text-light-on-surface-variant" aria-hidden="true">open_in_new</span>
-              </a>
-            </div>
+          <div class="flex flex-col gap-1.5">
+            <label for="reason" class="font-label text-label-lg text-light-primary">Describe the problem</label>
+            <textarea id="reason" v-model="reason" rows="5" placeholder="What happened? Be specific, the administrator reads this before deciding." class="w-full rounded-md bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-2.5 font-body text-body-md focus:border-light-primary focus:ring-1 focus:ring-light-primary"></textarea>
+            <span class="font-body text-body-sm text-light-on-surface-variant">At least 10 characters.</span>
           </div>
-
-          <!-- Organiser Trust Badge -->
-          <div class="pt-gutter-sm border-t border-light-outline-variant/40 flex flex-col gap-gutter-sm">
-            <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Organiser</span>
-            <div class="flex items-center justify-between gap-gutter-sm flex-wrap">
-              <span data-design-text-token="title-md" class="font-headline text-title-md text-light-primary">Cascade Pop-Up Collective</span>
-              <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant tabular-nums">Bond: 250.00 USDC</span>
-            </div>
-            <div class="flex flex-wrap items-center gap-gutter-sm">
-              <span data-component-id="badge-trust-trusted" data-component-type="badge" data-component-variant="trust" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-status-released-bg text-status-released-text">
-                <span class="material-symbols-outlined text-body-md" aria-hidden="true">shield</span>
-                <span data-design-text-token="label-md" class="font-label text-label-md">Trusted</span>
-              </span>
-              <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant tabular-nums">18 completed · 0 cancelled · 0 disputes</span>
-            </div>
+          <div class="flex justify-end">
+            <button type="button" class="px-gutter-lg py-2.5 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary cursor-pointer disabled:opacity-50" :disabled="busy || !ready" @click="submit">{{ busy ? 'Waiting for wallet...' : 'Raise dispute' }}</button>
           </div>
-        </aside>
-
-      </div>
+        </section>
+      </template>
     </main>
-
-    <!-- Footer -->
-    <footer class="bg-light-surface-container-lowest border-t border-light-outline-variant/60 py-gutter-xl">
-      <div class="max-w-7xl mx-auto px-5 md:px-page-x flex flex-col sm:flex-row items-start sm:items-center justify-between gap-gutter-md">
-        <div class="flex items-center gap-gutter-sm">
-          <span data-design-text-token="title-md" class="font-headline text-title-md text-light-primary">BoothVault</span>
-          <span class="text-light-outline-variant" aria-hidden="true">·</span>
-          <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Event booth escrow built for local markets</span>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-gutter-sm">
-          <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-light-surface-container-low border border-light-outline-variant/60">
-            <span class="w-2 h-2 rounded-full bg-status-released-text" aria-hidden="true"></span>
-            <span data-design-text-token="label-md" class="font-label text-label-md text-light-primary">Testnet demo</span>
-            <span class="text-light-outline-variant" aria-hidden="true">·</span>
-            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant">Stellar Testnet</span>
-          </span>
-        </div>
-      </div>
-    </footer>
-
+    <AppFooter />
   </div>
 </template>
-
-<script setup>
-import AppHeader from '../components/AppHeader.vue'
-</script>

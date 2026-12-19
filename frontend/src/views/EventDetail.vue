@@ -260,7 +260,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppHeader from '../components/AppHeader.vue'
 import { wallet, connect } from '../wallet'
@@ -277,20 +277,29 @@ const loadMsg = ref('Loading event from Stellar...')
 const showModal = ref(false)
 const agreementOpen = ref(false)
 const busy = ref(false)
+const hasBooth = ref(false)
 const shortAddr = (a) => (a ? `${a.slice(0, 4)}...${a.slice(-4)}` : '')
 
 async function load() {
   try {
     ev.value = await loadEvent(id)
     if (!ev.value) loadMsg.value = 'We could not find that event.'
+    await checkBooth()
   } catch (e) { loadMsg.value = explainError(e) }
 }
+async function checkBooth() {
+  hasBooth.value = ev.value && wallet.address ? await chain.hasBooth(id, wallet.address).catch(() => false) : false
+}
 onMounted(load)
+watch(() => wallet.address, checkBooth)
 
-const canBook = computed(() => ev.value && !ev.value.soldOut && !ev.value.closed)
+const isOrganiser = computed(() => !!ev.value && wallet.address === ev.value.organiser)
+const canBook = computed(() => ev.value && !ev.value.soldOut && !ev.value.closed && !isOrganiser.value && !hasBooth.value)
 const ctaLabel = computed(() => {
   const e = ev.value
   if (!e) return ''
+  if (isOrganiser.value) return 'You organise this event'
+  if (hasBooth.value) return 'You already have a booth here'
   if (e.cancelled) return 'Event cancelled'
   if (e.closed) return 'Booking closed'
   if (e.soldOut) return 'Sold out'

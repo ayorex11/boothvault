@@ -236,3 +236,63 @@ fn resale_cap_delist_and_cutoff() {
     assert!(ctx.client.try_buy_booking(&ctx.buyer, &bk, &1_000).is_err());
     assert!(ctx.client.try_list_booking(&bk, &100).is_err());
 }
+#[test]
+fn organiser_cannot_book_own_event() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    assert!(ctx.client.try_book(&ctx.organiser, &ev).is_err());
+}
+
+#[test]
+fn organiser_cannot_buy_booking_at_own_event() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+    ctx.client.list_booking(&bk, &100);
+    assert!(ctx.client.try_buy_booking(&ctx.organiser, &bk, &1_000).is_err());
+    // a different buyer is fine
+    ctx.client.buy_booking(&ctx.buyer, &bk, &100);
+}
+
+#[test]
+fn empty_event_earns_no_completion_credit() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    set_time(&ctx.env, EVENT_TIME + 10);
+    ctx.client.confirm_completion(&ev);
+    assert_eq!(ctx.client.get_stats(&ctx.organiser).completed, 0);
+}
+
+#[test]
+fn one_booth_per_wallet_per_event() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    ctx.client.book(&ctx.vendor, &ev);
+    assert!(ctx.client.try_book(&ctx.vendor, &ev).is_err());
+    assert!(ctx.client.has_booth(&ev, &ctx.vendor));
+    // a different event is still fine
+    let ev2 = create(&ctx, 5, 0);
+    ctx.client.book(&ctx.vendor, &ev2);
+}
+
+#[test]
+fn cannot_buy_a_second_booth_at_same_event() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    let _mine = ctx.client.book(&ctx.buyer, &ev);
+    let theirs = ctx.client.book(&ctx.vendor, &ev);
+    ctx.client.list_booking(&theirs, &100);
+    // the buyer already holds a booth here
+    assert!(ctx.client.try_buy_booking(&ctx.buyer, &theirs, &1_000).is_err());
+}
+
+#[test]
+fn seller_cannot_rebook_after_selling() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+    ctx.client.list_booking(&bk, &100);
+    ctx.client.buy_booking(&ctx.buyer, &bk, &100);
+    assert!(ctx.client.try_book(&ctx.vendor, &ev).is_err());
+    assert!(ctx.client.has_booth(&ev, &ctx.buyer));
+}

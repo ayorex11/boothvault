@@ -119,3 +119,10 @@ export async function loadBookings(preloaded) {
   }
   return raw.map((b) => ({ ...b, event: byId.get(b.eventId) }))
 }
+
+/** One booking with its event attached. */
+export async function loadBookingView(id) {
+  const b = await chain.getBooking(id)
+  const event = (await loadEvent(b.eventId)) || (await looseEvent(b.eventId))
+  return { ...b, event }
+}

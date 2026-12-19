@@ -1,19 +1,21 @@
 <script setup>
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { wallet, shortAddress, connect, disconnect, setRole } from '../wallet'
+import { ADMIN_ADDRESS } from '../config'
 
 const route = useRoute()
 const router = useRouter()
 const menuOpen = ref(false)
 const walletMenu = ref(false)
 
-const links = [
+const baseLinks = [
   { to: '/events', label: 'Events' },
   { to: '/marketplace', label: 'Marketplace' },
   { to: '/bookings', label: 'My bookings' },
   { to: '/organiser', label: 'Organiser' },
 ]
+const links = computed(() => (wallet.address === ADMIN_ADDRESS ? [...baseLinks, { to: '/admin', label: 'Admin' }] : baseLinks))
 const isActive = (to) => route.path === to || route.path.startsWith(to + '/')
 
 function pickRole(role) {

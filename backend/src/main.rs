@@ -1,7 +1,7 @@
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -306,6 +306,93 @@ async fn events_txs(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<Vec<Tx
     Ok(Json(rows))
 }
 
+// ---------- disputes (explanations only; the money decision lives on-chain) ----------
+#[derive(Serialize, Deserialize, FromRow)]
+struct DisputeRow {
+    booking_id: i32,
+    event_id: i32,
+    raised_by: String,
+    reason: String,
+    admin_note: String,
+    created: i64,
+}
+
+#[derive(Deserialize)]
+struct NewDispute {
+    booking_id: i32,
+    event_id: i32,
+    reason: String,
+}
+
+async fn save_dispute(State(db): State<PgPool>, h: HeaderMap, Json(r): Json<NewDispute>) -> Res<DisputeRow> {
+    let addr = auth(&h, &db).await?;
+    if r.reason.trim().is_empty() {
+        return Err(bad("reason required"));
+    }
+    let row = sqlx::query_as::<_, DisputeRow>(
+        "INSERT INTO disputes(booking_id,event_id,raised_by,reason,created)
+         VALUES($1,$2,$3,$4,$5)
+         ON CONFLICT (booking_id) DO UPDATE SET reason=EXCLUDED.reason
+         WHERE disputes.raised_by = EXCLUDED.raised_by
+         RETURNING *",
+    )
+    .bind(r.booking_id)
+    .bind(r.event_id)
+    .bind(addr)
+    .bind(r.reason)
+    .bind(now())
+    .fetch_optional(&db)
+    .await
+    .map_err(ise)?
+    .ok_or((StatusCode::FORBIDDEN, "not your dispute".to_string()))?;
+    Ok(Json(row))
+}
+
+async fn list_disputes(State(db): State<PgPool>) -> Res<Vec<DisputeRow>> {
+    let rows = sqlx::query_as::<_, DisputeRow>("SELECT * FROM disputes ORDER BY created DESC")
+        .fetch_all(&db)
+        .await
+        .map_err(ise)?;
+    Ok(Json(rows))
+}
+
+async fn get_dispute(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<DisputeRow> {
+    let row = sqlx::query_as::<_, DisputeRow>("SELECT * FROM disputes WHERE booking_id=$1")
+        .bind(id)
+        .fetch_optional(&db)
+        .await
+        .map_err(ise)?
+        .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
+    Ok(Json(row))
+}
+
+#[derive(Deserialize)]
+struct NoteReq {
+    note: String,
+}
+
+async fn admin_note(
+    State(db): State<PgPool>,
+    h: HeaderMap,
+    Path(id): Path<i32>,
+    Json(r): Json<NoteReq>,
+) -> Res<DisputeRow> {
+    let addr = auth(&h, &db).await?;
+    let admin = std::env::var("ADMIN_ADDRESS")
+        .unwrap_or_else(|_| "GACANLDJRLMCBE5W7VFRBV5T44ISAZZFJSPRGIP3B6CSTWHVHPJTTNQ6".to_string());
+    if addr != admin {
+        return Err((StatusCode::FORBIDDEN, "admin only".to_string()));
+    }
+    let row = sqlx::query_as::<_, DisputeRow>("UPDATE disputes SET admin_note=$2 WHERE booking_id=$1 RETURNING *")
+        .bind(id)
+        .bind(r.note)
+        .fetch_optional(&db)
+        .await
+        .map_err(ise)?
+        .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
+    Ok(Json(row))
+}
+
 async fn health() -> &'static str {
     "ok"
 }
@@ -334,6 +421,9 @@ async fn main() {
         .route("/events/{id}", get(get_event))
         .route("/events/{id}/tx", get(events_txs))
         .route("/tx", post(record_tx))
+        .route("/disputes", get(list_disputes).post(save_dispute))
+        .route("/disputes/{id}", get(get_dispute))
+        .route("/disputes/{id}/note", put(admin_note))
         .layer(CorsLayer::permissive())
         .with_state(pool);
 

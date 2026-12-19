@@ -25,6 +25,8 @@ pub enum Error {
     NotListed = 9,
     PriceChanged = 10,
     NothingToClaim = 11,
+    SelfDealing = 12,
+    AlreadyBooked = 13,
 }
 
 #[contracttype]
@@ -37,6 +39,8 @@ pub enum DataKey {
     Event(u32),
     Booking(u32),
     Stats(Address),
+    /// Set once a wallet books or buys a booth at an event. Never cleared.
+    Slot(u32, Address),
 }
 
 #[contracttype]
@@ -218,6 +222,16 @@ fn save_stats(env: &Env, who: &Address, s: &Stats) {
     env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND);
 }
 
+fn has_slot(env: &Env, event_id: u32, who: &Address) -> bool {
+    env.storage().persistent().has(&DataKey::Slot(event_id, who.clone()))
+}
+
+fn take_slot(env: &Env, event_id: u32, who: &Address) {
+    let key = DataKey::Slot(event_id, who.clone());
+    env.storage().persistent().set(&key, &true);
+    env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND);
+}
+
 fn token_client(env: &Env) -> token::Client<'_> {
     let addr: Address = env.storage().instance().get(&DataKey::Token).unwrap();
     token::Client::new(env, &addr)
@@ -300,6 +314,12 @@ impl EscrowContract {
         vendor.require_auth();
         env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
         let mut e = load_event(&env, event_id);
+        if vendor == e.organiser {
+            panic_with_error!(&env, Error::SelfDealing);
+        }
+        if has_slot(&env, event_id, &vendor) {
+            panic_with_error!(&env, Error::AlreadyBooked);
+        }
         if e.cancelled {
             panic_with_error!(&env, Error::EventCancelled);
         }
@@ -323,6 +343,7 @@ impl EscrowContract {
             ask: 0,
         };
         save_booking(&env, booking_id, &b);
+        take_slot(&env, event_id, &b.owner);
         Booked { event_id, booking_id, owner: vendor }.publish(&env);
         booking_id
     }
@@ -366,9 +387,12 @@ impl EscrowContract {
         e.completed = true;
         e.completed_at = now;
         save_event(&env, event_id, &e);
-        let mut s = load_stats(&env, &e.organiser);
-        s.completed += 1;
-        save_stats(&env, &e.organiser, &s);
+        // An event nobody booked proves nothing, so it earns no trust credit.
+        if e.booked > 0 {
+            let mut s = load_stats(&env, &e.organiser);
+            s.completed += 1;
+            save_stats(&env, &e.organiser, &s);
+        }
         Completed { event_id }.publish(&env);
     }
 
@@ -547,6 +571,12 @@ impl EscrowContract {
             panic_with_error!(&env, Error::InvalidInput);
         }
         let e = load_event(&env, b.event_id);
+        if buyer == e.organiser {
+            panic_with_error!(&env, Error::SelfDealing);
+        }
+        if has_slot(&env, b.event_id, &buyer) {
+            panic_with_error!(&env, Error::AlreadyBooked);
+        }
         if e.cancelled {
             panic_with_error!(&env, Error::EventCancelled);
         }
@@ -565,6 +595,7 @@ impl EscrowContract {
         b.listed = false;
         b.ask = 0;
         save_booking(&env, booking_id, &b);
+        take_slot(&env, b.event_id, &buyer);
         Sold { booking_id, seller, buyer, price }.publish(&env);
     }
 
@@ -576,6 +607,11 @@ impl EscrowContract {
 
     pub fn get_booking(env: Env, booking_id: u32) -> Booking {
         load_booking(&env, booking_id)
+    }
+
+    /// True if this wallet has ever booked or bought a booth at the event.
+    pub fn has_booth(env: Env, event_id: u32, who: Address) -> bool {
+        has_slot(&env, event_id, &who)
     }
 
     pub fn get_stats(env: Env, organiser: Address) -> Stats {

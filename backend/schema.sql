@@ -23,3 +23,10 @@ CREATE TABLE IF NOT EXISTS txs (
   event_id INT,
   booking_id INT,
   created BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS disputes (
+  booking_id INT PRIMARY KEY,
+  event_id INT NOT NULL,
+  raised_by TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  admin_note TEXT NOT NULL DEFAULT '',
+  created BIGINT NOT NULL);

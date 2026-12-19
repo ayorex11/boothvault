@@ -38,6 +38,8 @@ const CONTRACT_ERRORS = {
   9: 'This booking is not listed for sale.',
   10: 'The price changed. Please review it and try again.',
   11: 'There is nothing to claim.',
+  12: 'Organisers cannot book or buy booths at their own events.',
+  13: 'You already have a booth at this event. Each wallet can hold one booth per event.',
 }
 
 /** Turn wallet, RPC and contract failures into one plain sentence. */

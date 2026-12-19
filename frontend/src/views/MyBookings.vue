@@ -21,7 +21,6 @@ const loading = ref(false)
 const loadError = ref('')
 const busy = ref(false)
 const resale = ref(null) // { b, price }
-const disputeFor = ref(null)
 
 async function load() {
   if (!wallet.address) return
@@ -110,10 +109,6 @@ async function run(fn, meta) {
 const doRefund = (b) => run(() => chain.refund(wallet.address, b.id), { kind: 'refund', eventId: b.eventId, bookingId: b.id, ok: 'Refund sent to your wallet.' })
 const doRelease = (b) => run(() => chain.release(wallet.address, b.id), { kind: 'release', eventId: b.eventId, bookingId: b.id, ok: 'Payment released to the organiser.' })
 const doDelist = (b) => run(() => chain.delistBooking(wallet.address, b.id), { kind: 'delist_booking', eventId: b.eventId, bookingId: b.id, ok: 'Listing removed.' })
-async function doDispute() {
-  const b = disputeFor.value
-  if (await run(() => chain.raiseDispute(wallet.address, b.id), { kind: 'raise_dispute', eventId: b.eventId, bookingId: b.id, ok: 'Dispute raised. Your funds stay locked.' })) disputeFor.value = null
-}
 
 // ---- resale modal maths (BigInt, 7 decimals) ----
 const maxAsk = computed(() => (resale.value ? (resale.value.b.amount * 15000n) / 10000n : 0n))
@@ -213,12 +208,13 @@ const btn1 = 'px-gutter-md py-2 rounded bg-accent text-on-accent font-label text
               <p v-if="hint(b)" class="font-body text-body-sm text-light-on-surface-variant">{{ hint(b) }}</p>
             </div>
 
-            <footer v-if="can(b).resale || can(b).delist || can(b).dispute || can(b).release || can(b).refund" class="pt-gutter-sm border-t border-light-outline-variant/40 flex flex-wrap items-center justify-end gap-gutter-sm">
+            <footer v-if="b.status === 'Disputed' || can(b).resale || can(b).delist || can(b).dispute || can(b).release || can(b).refund" class="pt-gutter-sm border-t border-light-outline-variant/40 flex flex-wrap items-center justify-end gap-gutter-sm">
+              <router-link v-if="b.status === 'Disputed'" :to="'/bookings/' + b.id + '/dispute/status'" :class="btn2">View dispute</router-link>
               <button v-if="can(b).refund" type="button" :class="btn1" :disabled="busy" @click="doRefund(b)">Claim refund</button>
               <button v-if="can(b).release" type="button" :class="btn1" :disabled="busy" @click="doRelease(b)">Release to organiser</button>
               <button v-if="can(b).resale" type="button" :class="btn2" :disabled="busy" @click="resale = { b, price: '' }">List for resale</button>
               <button v-if="can(b).delist" type="button" :class="btn2" :disabled="busy" @click="doDelist(b)">Remove listing</button>
-              <button v-if="can(b).dispute" type="button" :class="btn2" :disabled="busy" @click="disputeFor = b">Raise a dispute</button>
+              <router-link v-if="can(b).dispute" :to="'/bookings/' + b.id + '/dispute'" :class="btn2">Raise a dispute</router-link>
             </footer>
           </article>
         </section>
@@ -254,14 +250,5 @@ const btn1 = 'px-gutter-md py-2 rounded bg-accent text-on-accent font-label text
       </template>
     </ModalShell>
 
-    <ModalShell v-if="disputeFor" title="Raise a dispute?" :subtitle="disputeFor.event.title" icon="gavel" tone="warn" @close="disputeFor = null">
-      <div class="rounded-md bg-status-disputed-bg/60 border border-status-disputed-text/25 p-gutter-md">
-        <p class="font-body text-body-md text-status-disputed-text">Your {{ money(disputeFor.amount) }} stays locked in escrow until an administrator decides whether to pay the organiser or refund you. The organiser cannot be paid while a dispute is open.</p>
-      </div>
-      <template #actions>
-        <button type="button" :class="btn2" @click="disputeFor = null">Keep as is</button>
-        <button type="button" :class="btn1" :disabled="busy" @click="doDispute">{{ busy ? 'Waiting for wallet...' : 'Raise dispute' }}</button>
-      </template>
-    </ModalShell>
   </div>
 </template>

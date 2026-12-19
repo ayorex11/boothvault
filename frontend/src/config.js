@@ -8,3 +8,5 @@ export const TOKEN_ID =
 export const EXPLORER = 'https://stellar.expert/explorer/testnet'
 // Public, funded testnet account used only to simulate read-only contract calls.
 export const READ_ACCOUNT = 'GACANLDJRLMCBE5W7VFRBV5T44ISAZZFJSPRGIP3B6CSTWHVHPJTTNQ6'
+// The account that can resolve disputes (set when the contract was deployed).
+export const ADMIN_ADDRESS = import.meta.env.VITE_ADMIN_ADDRESS || 'GACANLDJRLMCBE5W7VFRBV5T44ISAZZFJSPRGIP3B6CSTWHVHPJTTNQ6'
