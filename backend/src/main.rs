@@ -627,12 +627,14 @@ async fn main() {
         .await
         .expect("schema failed");
     // Remove expired sign-in challenges and sessions.
-    for table in ["challenges", "sessions"] {
-        let _ = sqlx::query(&format!("DELETE FROM {table} WHERE expires < $1"))
-            .bind(now())
-            .execute(&pool)
-            .await;
-    }
+    let _ = sqlx::query("DELETE FROM challenges WHERE expires < $1")
+        .bind(now())
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM sessions WHERE expires < $1")
+        .bind(now())
+        .execute(&pool)
+        .await;
 
     let app = Router::new()
         .route("/health", get(health))
