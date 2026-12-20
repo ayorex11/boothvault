@@ -1,8 +1,9 @@
 <script setup>
 import { fileUrl, prettySize } from '../evidence'
+import { ADMIN_ADDRESS } from '../config'
 defineProps({ items: { type: Array, default: () => [] }, organiser: { type: String, default: '' } })
 const name = (n) => { try { return decodeURIComponent(n) } catch { return n } }
-const who = (u, org) => (u === org ? 'Organiser' : 'Vendor')
+const who = (u, org) => (u === org ? 'Organiser' : u === ADMIN_ADDRESS ? 'Administrator' : 'Vendor')
 </script>
 
 <template>

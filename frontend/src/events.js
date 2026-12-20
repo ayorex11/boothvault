@@ -64,6 +64,7 @@ function build(meta, c, stats) {
     bond: c.bond - c.bondSlashed, // what is still at stake
     bondTotal: c.bond,
     bondSlashed: c.bondSlashed,
+    bondShareCapped: c.booked ? (() => { let x = c.bond / BigInt(c.booked); if (x > c.price) x = c.price; const left = c.bond - c.bondSlashed; return x > left ? left : x })() : 0n,
     bondShare: c.booked ? ((c.bond / BigInt(c.booked)) < (c.bond - c.bondSlashed) ? c.bond / BigInt(c.booked) : c.bond - c.bondSlashed) : 0n,
     capacity: c.capacity,
     booked: c.booked,
@@ -114,12 +115,16 @@ export async function loadEvents() {
 
 export async function loadEvent(id) {
   statsCache.clear()
-  const meta = await api(`/events/${id}`).catch(() => null)
-  if (!meta) return null
-  const ev = await combine(meta)
+  // Several wallets could have posted details for this id; only the real organiser's row passes the chain check.
+  const metas = await api(`/events/${id}`).catch(() => [])
+  let ev = null
+  for (const m of metas) {
+    ev = await combine(m).catch(() => null)
+    if (ev) break
+  }
   if (!ev) return null
   const txs = await api(`/events/${id}/tx`).catch(() => [])
-  const created = txs.find((t) => t.kind === 'create_event')
+  const created = txs.find((t) => t.kind === 'create_event' && t.address === ev.organiser)
   ev.txHash = created ? created.tx_hash : ''
   ev.txShort = created ? `${created.tx_hash.slice(0, 4)}...${created.tx_hash.slice(-4)}` : 'contract'
   ev.txUrl = created ? `${EXPLORER}/tx/${created.tx_hash}` : `${EXPLORER}/contract/`

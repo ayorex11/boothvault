@@ -3,7 +3,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{get, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -17,7 +17,9 @@ type Err = (StatusCode, String);
 type Res<T> = Result<Json<T>, Err>;
 
 fn ise<E: std::fmt::Display>(e: E) -> Err {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    // Details stay in the server log; clients only see a generic message.
+    eprintln!("internal error: {e}");
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
 }
 fn bad(m: &str) -> Err {
     (StatusCode::BAD_REQUEST, m.to_string())
@@ -208,13 +210,14 @@ async fn upsert_event(State(db): State<PgPool>, h: HeaderMap, Json(r): Json<NewE
     if r.title.trim().is_empty() {
         return Err(bad("title required"));
     }
+    // One row per (on-chain id, organiser): a stranger registering an id cannot block the real organiser.
+    // The app only trusts the row whose organiser matches the event on the blockchain.
     let row = sqlx::query_as::<_, EventRow>(
         "INSERT INTO events(on_chain_id,organiser,title,description,location,category,image_url,event_time)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-         ON CONFLICT (on_chain_id) DO UPDATE SET
+         ON CONFLICT (on_chain_id, organiser) DO UPDATE SET
            title=EXCLUDED.title, description=EXCLUDED.description, location=EXCLUDED.location,
            category=EXCLUDED.category, image_url=EXCLUDED.image_url, event_time=EXCLUDED.event_time
-         WHERE events.organiser = EXCLUDED.organiser
          RETURNING *",
     )
     .bind(r.on_chain_id)
@@ -225,10 +228,9 @@ async fn upsert_event(State(db): State<PgPool>, h: HeaderMap, Json(r): Json<NewE
     .bind(r.category)
     .bind(r.image_url)
     .bind(r.event_time)
-    .fetch_optional(&db)
+    .fetch_one(&db)
     .await
-    .map_err(ise)?
-    .ok_or((StatusCode::FORBIDDEN, "not the organiser of this event".to_string()))?;
+    .map_err(ise)?;
     Ok(Json(row))
 }
 
@@ -240,14 +242,13 @@ async fn list_events(State(db): State<PgPool>) -> Res<Vec<EventRow>> {
     Ok(Json(rows))
 }
 
-async fn get_event(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<EventRow> {
-    let row = sqlx::query_as::<_, EventRow>("SELECT * FROM events WHERE on_chain_id=$1")
+async fn get_event(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<Vec<EventRow>> {
+    let rows = sqlx::query_as::<_, EventRow>("SELECT * FROM events WHERE on_chain_id=$1")
         .bind(id)
-        .fetch_optional(&db)
+        .fetch_all(&db)
         .await
-        .map_err(ise)?
-        .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
-    Ok(Json(row))
+        .map_err(ise)?;
+    Ok(Json(rows))
 }
 
 // ---------- transaction history ----------
@@ -274,7 +275,7 @@ async fn record_tx(State(db): State<PgPool>, h: HeaderMap, Json(r): Json<NewTx>)
     let row = sqlx::query_as::<_, TxRow>(
         "INSERT INTO txs(tx_hash,address,kind,event_id,booking_id,created)
          VALUES($1,$2,$3,$4,$5,$6)
-         ON CONFLICT (tx_hash) DO UPDATE SET kind=txs.kind
+         ON CONFLICT (tx_hash, address) DO UPDATE SET kind=txs.kind
          RETURNING *",
     )
     .bind(r.tx_hash)
@@ -315,7 +316,6 @@ struct DisputeRow {
     event_id: i32,
     raised_by: String,
     reason: String,
-    admin_note: String,
     created: i64,
 }
 
@@ -328,25 +328,25 @@ struct NewDispute {
 
 async fn save_dispute(State(db): State<PgPool>, h: HeaderMap, Json(r): Json<NewDispute>) -> Res<DisputeRow> {
     let addr = auth(&h, &db).await?;
-    if r.reason.trim().is_empty() {
-        return Err(bad("reason required"));
+    let reason = r.reason.trim().to_string();
+    if reason.is_empty() || reason.chars().count() > 4000 {
+        return Err(bad("reason must be 1 to 4000 characters"));
     }
+    // Keyed by (booking, wallet): the app shows the row written by the booking's real owner.
     let row = sqlx::query_as::<_, DisputeRow>(
         "INSERT INTO disputes(booking_id,event_id,raised_by,reason,created)
          VALUES($1,$2,$3,$4,$5)
-         ON CONFLICT (booking_id) DO UPDATE SET reason=EXCLUDED.reason
-         WHERE disputes.raised_by = EXCLUDED.raised_by
+         ON CONFLICT (booking_id, raised_by) DO UPDATE SET reason=EXCLUDED.reason
          RETURNING *",
     )
     .bind(r.booking_id)
     .bind(r.event_id)
     .bind(addr)
-    .bind(r.reason)
+    .bind(reason)
     .bind(now())
-    .fetch_optional(&db)
+    .fetch_one(&db)
     .await
-    .map_err(ise)?
-    .ok_or((StatusCode::FORBIDDEN, "not your dispute".to_string()))?;
+    .map_err(ise)?;
     Ok(Json(row))
 }
 
@@ -358,41 +358,98 @@ async fn list_disputes(State(db): State<PgPool>) -> Res<Vec<DisputeRow>> {
     Ok(Json(rows))
 }
 
-async fn get_dispute(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<DisputeRow> {
-    let row = sqlx::query_as::<_, DisputeRow>("SELECT * FROM disputes WHERE booking_id=$1")
+async fn get_dispute(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<Vec<DisputeRow>> {
+    let rows = sqlx::query_as::<_, DisputeRow>("SELECT * FROM disputes WHERE booking_id=$1")
         .bind(id)
-        .fetch_optional(&db)
+        .fetch_all(&db)
         .await
-        .map_err(ise)?
-        .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
-    Ok(Json(row))
+        .map_err(ise)?;
+    Ok(Json(rows))
+}
+
+/// A message in a dispute: a party's statement, the admin's ruling note, or the admin asking for more evidence.
+#[derive(Serialize, FromRow)]
+struct NoteRow {
+    id: i32,
+    booking_id: i32,
+    author: String,
+    kind: String,
+    body: String,
+    deadline: Option<i64>,
+    created: i64,
 }
 
 #[derive(Deserialize)]
-struct NoteReq {
-    note: String,
+struct NewNote {
+    kind: String,
+    body: String,
+    deadline: Option<i64>,
 }
 
-async fn admin_note(
+async fn add_note(
     State(db): State<PgPool>,
     h: HeaderMap,
     Path(id): Path<i32>,
-    Json(r): Json<NoteReq>,
-) -> Res<DisputeRow> {
+    Json(r): Json<NewNote>,
+) -> Res<NoteRow> {
     let addr = auth(&h, &db).await?;
-    let admin = std::env::var("ADMIN_ADDRESS")
-        .unwrap_or_else(|_| "GACANLDJRLMCBE5W7VFRBV5T44ISAZZFJSPRGIP3B6CSTWHVHPJTTNQ6".to_string());
-    if addr != admin {
-        return Err((StatusCode::FORBIDDEN, "admin only".to_string()));
+    let body = r.body.trim().to_string();
+    if body.is_empty() || body.chars().count() > 2000 {
+        return Err(bad("message must be 1 to 2000 characters"));
     }
-    let row = sqlx::query_as::<_, DisputeRow>("UPDATE disputes SET admin_note=$2 WHERE booking_id=$1 RETURNING *")
+    match r.kind.as_str() {
+        "statement" => {}
+        "admin_note" | "evidence_request" => {
+            if addr != admin_address() {
+                return Err((StatusCode::FORBIDDEN, "admin only".to_string()));
+            }
+        }
+        _ => return Err(bad("unknown message type")),
+    }
+    let deadline = if r.kind == "evidence_request" {
+        let d = r.deadline.ok_or_else(|| bad("deadline required"))?;
+        if d <= now() || d > now() + 14 * 24 * 3600 {
+            return Err(bad("deadline must be within the next 14 days"));
+        }
+        Some(d)
+    } else {
+        None
+    };
+    let count: i64 = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM dispute_notes WHERE booking_id=$1 AND author=$2")
         .bind(id)
-        .bind(r.note)
-        .fetch_optional(&db)
+        .bind(&addr)
+        .fetch_one(&db)
         .await
-        .map_err(ise)?
-        .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
+        .map_err(ise)?;
+    if count >= 12 {
+        return Err(bad("too many messages"));
+    }
+    let row = sqlx::query_as::<_, NoteRow>(
+        "INSERT INTO dispute_notes(booking_id,author,kind,body,deadline,created)
+         VALUES($1,$2,$3,$4,$5,$6)
+         RETURNING id,booking_id,author,kind,body,deadline,created",
+    )
+    .bind(id)
+    .bind(&addr)
+    .bind(r.kind)
+    .bind(body)
+    .bind(deadline)
+    .bind(now())
+    .fetch_one(&db)
+    .await
+    .map_err(ise)?;
     Ok(Json(row))
+}
+
+async fn list_notes(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<Vec<NoteRow>> {
+    let rows = sqlx::query_as::<_, NoteRow>(
+        "SELECT id,booking_id,author,kind,body,deadline,created FROM dispute_notes WHERE booking_id=$1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(&db)
+    .await
+    .map_err(ise)?;
+    Ok(Json(rows))
 }
 
 // ---------- dispute evidence (photos, short videos, PDFs) ----------
@@ -434,19 +491,29 @@ async fn add_evidence(
     body: Bytes,
 ) -> Res<EvidenceMeta> {
     let addr = auth(&h, &db).await?;
-    let d = sqlx::query_as::<_, (String, i32)>("SELECT raised_by, event_id FROM disputes WHERE booking_id=$1")
+    let rows = sqlx::query_as::<_, (String, i32)>("SELECT raised_by, event_id FROM disputes WHERE booking_id=$1")
         .bind(id)
-        .fetch_optional(&db)
-        .await
-        .map_err(ise)?
-        .ok_or((StatusCode::NOT_FOUND, "dispute not found".to_string()))?;
-    let organiser: Option<String> = sqlx::query_scalar::<_, String>("SELECT organiser FROM events WHERE on_chain_id=$1")
-        .bind(d.1)
-        .fetch_optional(&db)
+        .fetch_all(&db)
         .await
         .map_err(ise)?;
-    let is_organiser = organiser.as_deref() == Some(addr.as_str());
-    if addr != d.0 && addr != admin_address() && !is_organiser {
+    if rows.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "dispute not found".to_string()));
+    }
+    let mut allowed = addr == admin_address() || rows.iter().any(|r| r.0 == addr);
+    if !allowed {
+        for (_, event_id) in &rows {
+            let organisers = sqlx::query_scalar::<_, String>("SELECT organiser FROM events WHERE on_chain_id=$1")
+                .bind(*event_id)
+                .fetch_all(&db)
+                .await
+                .map_err(ise)?;
+            if organisers.iter().any(|o| *o == addr) {
+                allowed = true;
+                break;
+            }
+        }
+    }
+    if !allowed {
         return Err((StatusCode::FORBIDDEN, "not a party to this dispute".to_string()));
     }
     if body.is_empty() {
@@ -499,6 +566,22 @@ async fn add_evidence(
     Ok(Json(row))
 }
 
+/// Ends the session so the token stops working immediately.
+async fn logout(State(db): State<PgPool>, h: HeaderMap) -> Result<StatusCode, Err> {
+    if let Some(token) = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        sqlx::query("DELETE FROM sessions WHERE token=$1")
+            .bind(token)
+            .execute(&db)
+            .await
+            .map_err(ise)?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_evidence(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<Vec<EvidenceMeta>> {
     let rows = sqlx::query_as::<_, EvidenceMeta>(
         "SELECT id,booking_id,uploader,filename,mime,size,sha256,created FROM evidence WHERE booking_id=$1 ORDER BY id",
@@ -543,11 +626,19 @@ async fn main() {
         .execute(&pool)
         .await
         .expect("schema failed");
+    // Remove expired sign-in challenges and sessions.
+    for table in ["challenges", "sessions"] {
+        let _ = sqlx::query(&format!("DELETE FROM {table} WHERE expires < $1"))
+            .bind(now())
+            .execute(&pool)
+            .await;
+    }
 
     let app = Router::new()
         .route("/health", get(health))
         .route("/auth/challenge", post(challenge))
         .route("/auth/verify", post(verify))
+        .route("/auth/logout", post(logout))
         .route("/me", get(get_me).put(put_me))
         .route("/me/tx", get(my_txs))
         .route("/events", get(list_events).post(upsert_event))
@@ -556,7 +647,7 @@ async fn main() {
         .route("/tx", post(record_tx))
         .route("/disputes", get(list_disputes).post(save_dispute))
         .route("/disputes/{id}", get(get_dispute))
-        .route("/disputes/{id}/note", put(admin_note))
+        .route("/disputes/{id}/notes", get(list_notes).post(add_note))
         .route("/disputes/{id}/evidence", get(list_evidence).post(add_evidence))
         .route("/evidence/{id}/file", get(evidence_file))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))

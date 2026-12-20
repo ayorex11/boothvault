@@ -17,6 +17,7 @@ const loadError = ref('')
 const busy = ref(false)
 const buying = ref(null)
 const owned = ref(new Set())
+const dayBlocked = ref(new Set())
 
 async function load() {
   loading.value = true
@@ -25,10 +26,14 @@ async function load() {
 }
 // Events where this wallet already holds a booth, so we can disable those Buy buttons.
 async function checkSlots() {
-  if (!wallet.address) { owned.value = new Set(); return }
-  const ids = [...new Set(listings.value.map((b) => b.eventId))]
-  const res = await Promise.all(ids.map((i) => chain.hasBooth(i, wallet.address).catch(() => false)))
-  owned.value = new Set(ids.filter((_, i) => res[i]))
+  if (!wallet.address) { owned.value = new Set(); dayBlocked.value = new Set(); return }
+  const items = [...new Map(listings.value.map((b) => [b.eventId, b.event.eventTime])).entries()]
+  const res = await Promise.all(items.map(async ([id, t]) => [
+    await chain.hasBooth(id, wallet.address).catch(() => false),
+    await chain.bookedThatDay(wallet.address, t).catch(() => false),
+  ]))
+  owned.value = new Set(items.filter((_, i) => res[i][0]).map(([id]) => id))
+  dayBlocked.value = new Set(items.filter((_, i) => !res[i][0] && res[i][1]).map(([id]) => id))
 }
 onMounted(load)
 watch(() => wallet.address, checkSlots)
@@ -107,6 +112,7 @@ const btn2 = 'px-gutter-md py-2 rounded bg-light-surface-container-lowest text-l
             <router-link v-if="b.owner === wallet.address" to="/bookings" :class="btn2" class="w-full inline-flex justify-center">Your listing</router-link>
             <button v-else-if="b.event.organiser === wallet.address" type="button" :class="btn2" class="w-full opacity-60" disabled>Organisers cannot buy their own booths</button>
             <button v-else-if="owned.has(b.eventId)" type="button" :class="btn2" class="w-full opacity-60" disabled>You already have a booth at this event</button>
+            <button v-else-if="dayBlocked.has(b.eventId)" type="button" :class="btn2" class="w-full opacity-60" disabled>You already have a booth on this date</button>
             <button v-else type="button" :class="btn1" class="w-full" @click="askToBuy(b)">Buy booth</button>
           </footer>
         </article>

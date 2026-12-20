@@ -283,6 +283,7 @@ const showModal = ref(false)
 const agreementOpen = ref(false)
 const busy = ref(false)
 const hasBooth = ref(false)
+const hasDay = ref(false)
 const shortAddr = (a) => (a ? `${a.slice(0, 4)}...${a.slice(-4)}` : '')
 
 async function load() {
@@ -293,13 +294,15 @@ async function load() {
   } catch (e) { loadMsg.value = explainError(e) }
 }
 async function checkBooth() {
-  hasBooth.value = ev.value && wallet.address ? await chain.hasBooth(id, wallet.address).catch(() => false) : false
+  if (!ev.value || !wallet.address) { hasBooth.value = false; hasDay.value = false; return }
+  hasBooth.value = await chain.hasBooth(id, wallet.address).catch(() => false)
+  hasDay.value = await chain.bookedThatDay(wallet.address, ev.value.eventTime).catch(() => false)
 }
 onMounted(load)
 watch(() => wallet.address, checkBooth)
 
 const isOrganiser = computed(() => !!ev.value && wallet.address === ev.value.organiser)
-const canBook = computed(() => ev.value && !ev.value.soldOut && !ev.value.closed && !isOrganiser.value && !hasBooth.value)
+const canBook = computed(() => ev.value && !ev.value.soldOut && !ev.value.closed && !isOrganiser.value && !hasBooth.value && !hasDay.value)
 const canCta = computed(() => isOrganiser.value || canBook.value)
 function onCta() { if (isOrganiser.value) router.push('/organiser'); else openBooking() }
 const ctaLabel = computed(() => {
@@ -307,6 +310,7 @@ const ctaLabel = computed(() => {
   if (!e) return ''
   if (isOrganiser.value) return 'Manage event'
   if (hasBooth.value) return 'You already have a booth here'
+  if (hasDay.value) return 'You already have a booth on this date'
   if (e.cancelled) return 'Event cancelled'
   if (e.closed) return 'Booking closed'
   if (e.soldOut) return 'Sold out'

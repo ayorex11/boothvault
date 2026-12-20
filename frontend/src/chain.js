@@ -44,7 +44,7 @@ export async function write(method, source, args) {
   })
   const signed = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE)
   const sent = await server.sendTransaction(signed)
-  if (sent.status === 'ERROR') throw new Error('The network rejected the transaction.')
+  if (sent.status === 'ERROR' || sent.status === 'TRY_AGAIN_LATER') throw new Error('The network could not accept the transaction right now. Please try again.')
   const done = await server.pollTransaction(sent.hash, { attempts: 40 })
   if (done.status !== 'SUCCESS') throw new Error(`Transaction failed on-chain (${done.status}).`)
   return { hash: sent.hash, value: done.returnValue ? scValToNative(done.returnValue) : undefined }
@@ -82,6 +82,7 @@ export function normBooking(id, c) {
     listed: !!c.listed,
     ask: BigInt(c.ask),
     refund: BigInt(c.refund),
+    disputedAt: num(c.disputed_at),
   }
 }
 
@@ -93,6 +94,7 @@ export async function getStats(addr) {
   return { eventsCreated: num(s.events_created), completed: num(s.completed), cancelled: num(s.cancelled), lostDisputes: num(s.lost_disputes) }
 }
 export const hasBooth = async (eventId, who) => Boolean(await read('has_booth', [A.u32(eventId), A.addr(who)]))
+export const bookedThatDay = async (who, eventTime) => Boolean(await read('booked_that_day', [A.addr(who), A.u64(eventTime)]))
 export const eventCount = async () => num(await read('event_count'))
 export const bookingCount = async () => num(await read('booking_count'))
 
@@ -113,6 +115,7 @@ export const reclaimBond = (who, eventId) => write('reclaim_bond', who, [id32(ev
 export const release = (who, bookingId) => write('release', who, [id32(bookingId)])
 export const refund = (who, bookingId) => write('refund', who, [id32(bookingId)])
 export const cancelBooking = (who, bookingId) => write('cancel_booking', who, [id32(bookingId)])
+export const claimStaleDispute = (who, bookingId) => write('claim_stale_dispute', who, [id32(bookingId)])
 export const raiseDispute = (who, bookingId) => write('raise_dispute', who, [id32(bookingId)])
 export const listBooking = (who, bookingId, ask) => write('list_booking', who, [id32(bookingId), A.i128(toUnits(ask))])
 export const delistBooking = (who, bookingId) => write('delist_booking', who, [id32(bookingId)])

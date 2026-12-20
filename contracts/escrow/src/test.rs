@@ -9,6 +9,7 @@ const PRICE: i128 = 100;
 const BOND: i128 = 200;
 const EVENT_TIME: u64 = 2_000;
 const WINDOW: u64 = 500;
+const DAY_SECS: u64 = 86_400;
 const FULL_BEFORE: u64 = 500; // full refund if cancelled 500s+ before the event
 const HALF_BEFORE: u64 = 200; // half refund 200s+ before
 
@@ -49,6 +50,12 @@ fn setup() -> Ctx {
     let id = env.register(EscrowContract, (admin, token.clone()));
     let client = EscrowContractClient::new(&env, &id);
     Ctx { env, client, token, organiser, vendor, buyer }
+}
+
+/// An event on a different date: `offset` seconds after the standard event time.
+fn create_on(ctx: &Ctx, offset: u64) -> u32 {
+    ctx.client
+        .create_event(&ctx.organiser, &PRICE, &5, &(EVENT_TIME + offset), &WINDOW, &0, &FULL_BEFORE, &HALF_BEFORE)
 }
 
 fn create(ctx: &Ctx, capacity: u32, bond: i128) -> u32 {
@@ -274,8 +281,8 @@ fn one_booth_per_wallet_per_event() {
     ctx.client.book(&ctx.vendor, &ev);
     assert!(ctx.client.try_book(&ctx.vendor, &ev).is_err());
     assert!(ctx.client.has_booth(&ev, &ctx.vendor));
-    // a different event is still fine
-    let ev2 = create(&ctx, 5, 0);
+    // a different event on a different date is still fine
+    let ev2 = create_on(&ctx, 2 * DAY_SECS);
     ctx.client.book(&ctx.vendor, &ev2);
 }
 
@@ -397,4 +404,102 @@ fn organiser_win_keeps_the_whole_bond() {
     ctx.client.reclaim_bond(&ev);
     // 1000 - 100 bond + 100 payout + 100 bond back
     assert_eq!(bal(&ctx, &ctx.organiser), 1_100);
+}
+
+#[test]
+fn one_booking_per_date_across_events() {
+    let ctx = setup();
+    let first = create(&ctx, 5, 0);
+    let same_date = create(&ctx, 5, 0);
+    let next_week = create_on(&ctx, 7 * DAY_SECS);
+    ctx.client.book(&ctx.vendor, &first);
+    assert!(ctx.client.try_book(&ctx.vendor, &same_date).is_err());
+    assert!(ctx.client.booked_that_day(&ctx.vendor, &EVENT_TIME));
+    ctx.client.book(&ctx.vendor, &next_week); // a different date is fine
+}
+
+#[test]
+fn cancelling_a_booking_or_an_event_frees_the_date() {
+    let ctx = setup();
+    let first = create(&ctx, 5, 0);
+    let second = create(&ctx, 5, 0);
+    let third = create(&ctx, 5, 0);
+    let bk = ctx.client.book(&ctx.vendor, &first);
+    ctx.client.cancel_booking(&bk);
+    let bk2 = ctx.client.book(&ctx.vendor, &second); // freed by the vendor's own cancellation
+    assert!(ctx.client.try_book(&ctx.vendor, &third).is_err());
+    ctx.client.cancel_event(&second); // the organiser cancels: the date is free again
+    assert!(!ctx.client.booked_that_day(&ctx.vendor, &EVENT_TIME));
+    ctx.client.book(&ctx.vendor, &third);
+    assert_eq!(ctx.client.get_booking(&bk2).status, BookingStatus::Held);
+}
+
+#[test]
+fn selling_a_booking_moves_the_date_to_the_buyer() {
+    let ctx = setup();
+    let first = create(&ctx, 5, 0);
+    let other = create(&ctx, 5, 0);
+    let bk = ctx.client.book(&ctx.vendor, &first);
+    ctx.client.list_booking(&bk, &100);
+    ctx.client.buy_booking(&ctx.buyer, &bk, &100);
+    ctx.client.book(&ctx.vendor, &other); // the seller's date is free again
+    assert!(ctx.client.try_book(&ctx.buyer, &other).is_err()); // the buyer now holds it
+}
+
+#[test]
+fn cannot_buy_a_booking_on_a_date_you_already_hold() {
+    let ctx = setup();
+    let first = create(&ctx, 5, 0);
+    let other = create(&ctx, 5, 0);
+    let _mine = ctx.client.book(&ctx.buyer, &first);
+    let theirs = ctx.client.book(&ctx.vendor, &other);
+    ctx.client.list_booking(&theirs, &100);
+    assert!(ctx.client.try_buy_booking(&ctx.buyer, &theirs, &1_000).is_err());
+}
+
+#[test]
+fn rejects_unbounded_windows_and_far_future_events() {
+    let ctx = setup();
+    let make = |t: u64, w: u64| {
+        ctx.client
+            .try_create_event(&ctx.organiser, &PRICE, &5, &t, &w, &0, &FULL_BEFORE, &HALF_BEFORE)
+    };
+    assert!(make(EVENT_TIME, u64::MAX).is_err()); // would overflow and brick refunds
+    assert!(make(EVENT_TIME, 31 * DAY_SECS).is_err());
+    assert!(make(1_000 + 366 * DAY_SECS, WINDOW).is_err());
+    assert!(make(EVENT_TIME, 30 * DAY_SECS).is_ok());
+}
+
+#[test]
+fn vendor_win_bond_share_is_capped_at_the_booth_fee() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 200); // one booking, so an uncapped share would be the whole 200
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+    set_time(&ctx.env, EVENT_TIME + 10);
+    ctx.client.confirm_completion(&ev);
+    ctx.client.raise_dispute(&bk);
+    ctx.client.resolve(&bk, &false);
+    assert_eq!(bal(&ctx, &ctx.vendor), 1_100); // fee back (100) + capped share (100)
+
+    set_time(&ctx.env, EVENT_TIME + 10 + WINDOW);
+    ctx.client.reclaim_bond(&ev);
+    assert_eq!(bal(&ctx, &ctx.organiser), 900); // 1000 - 200 + the 100 left over
+}
+
+#[test]
+fn vendor_can_reclaim_after_the_admin_goes_silent() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+    set_time(&ctx.env, EVENT_TIME + 10);
+    ctx.client.confirm_completion(&ev);
+    ctx.client.raise_dispute(&bk);
+
+    set_time(&ctx.env, EVENT_TIME + 10 + 14 * DAY_SECS - 1);
+    assert!(ctx.client.try_claim_stale_dispute(&bk).is_err());
+    set_time(&ctx.env, EVENT_TIME + 10 + 14 * DAY_SECS);
+    ctx.client.claim_stale_dispute(&bk);
+    assert_eq!(bal(&ctx, &ctx.vendor), 1_000);
+    assert_eq!(ctx.client.get_booking(&bk).status, BookingStatus::Refunded);
+    assert!(ctx.client.try_resolve(&bk, &true).is_err()); // too late for the admin now
 }

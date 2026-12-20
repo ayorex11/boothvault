@@ -32,7 +32,7 @@ async function load() {
     const [all, mine, ds] = await Promise.all([loadBookings(), api('/me/tx').catch(() => []), api('/disputes').catch(() => [])])
     bookings.value = all.filter((b) => b.owner === wallet.address).sort((a, b) => b.id - a.id)
     txs.value = mine
-    disputes.value = Object.fromEntries(ds.map((d) => [d.booking_id, d]))
+    disputes.value = Object.fromEntries(ds.filter((d) => d.raised_by === wallet.address).map((d) => [d.booking_id, d]))
   } catch (e) {
     loadError.value = explainError(e)
   } finally {
@@ -89,6 +89,7 @@ function steps(b) {
 
 function hint(b) {
   const e = b.event
+  if (b.status === 'Held' && !e.cancelled && now.value < e.eventTime && refundTier(e, now.value) === null) return 'Cancelling for a refund is closed under this event’s policy. You can still list the booking for resale.'
   if (b.status === 'Cancelled') return `You cancelled this booking and received ${money(b.refund)}. The booth was released for someone else.`
   if (b.status === 'Refunded' && disputes.value[b.id]) return 'An administrator ruled in your favour. You were refunded, plus a share of the organiser’s bond.'
   if (b.status === 'Released' && disputes.value[b.id]) return 'An administrator ruled in favour of the organiser.'
@@ -109,7 +110,7 @@ function txFor(b) {
   const t = txs.value.find((x) => x.booking_id === b.id)
   return t ? { url: `${EXPLORER}/tx/${t.tx_hash}`, short: `${t.tx_hash.slice(0, 4)}...${t.tx_hash.slice(-4)}` } : { url: `${EXPLORER}/contract/${b.owner}`, short: 'account' }
 }
-const kindLabel = { cancel_booking: 'Cancelled a booking', create_event: 'Created event', book: 'Booked a booth', release: 'Released payment', refund: 'Claimed refund', raise_dispute: 'Raised dispute', list_booking: 'Listed for resale', delist_booking: 'Removed listing', buy_booking: 'Bought a booking', confirm_completion: 'Confirmed event', cancel_event: 'Cancelled event', reclaim_bond: 'Reclaimed bond', resolve: 'Resolved dispute' }
+const kindLabel = { claim_stale_dispute: 'Reclaimed after no ruling', cancel_booking: 'Cancelled a booking', create_event: 'Created event', book: 'Booked a booth', release: 'Released payment', refund: 'Claimed refund', raise_dispute: 'Raised dispute', list_booking: 'Listed for resale', delist_booking: 'Removed listing', buy_booking: 'Bought a booking', confirm_completion: 'Confirmed event', cancel_event: 'Cancelled event', reclaim_bond: 'Reclaimed bond', resolve: 'Resolved dispute' }
 
 async function run(fn, meta) {
   busy.value = true

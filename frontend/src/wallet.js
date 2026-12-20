@@ -70,6 +70,7 @@ export async function connect() {
 }
 
 export async function disconnect() {
+  await api('/auth/logout', { method: 'POST' }).catch(() => {})
   try { const { StellarWalletsKit } = await getKit(); await StellarWalletsKit.disconnect() } catch { /* wallet may already be gone */ }
   wallet.address = ''
   wallet.token = ''

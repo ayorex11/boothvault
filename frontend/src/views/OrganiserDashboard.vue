@@ -51,6 +51,8 @@ const awaiting = computed(() => active.value.filter((e) => !e.completed && now.v
 const stakedEvents = computed(() => mine.value.filter((e) => e.bond > 0n && !e.bondClaimed && !(e.cancelled && e.booked > 0)))
 const stakedTotal = computed(() => stakedEvents.value.reduce((t, e) => t + e.bond, 0n))
 
+const openDisputes = computed(() => myBookings.value.filter((b) => b.status === 'Disputed'))
+const shortAddr = (a) => `${a.slice(0, 4)}...${a.slice(-4)}`
 const tier = computed(() => tierOf(stats.value))
 const tierHint = computed(() => {
   const s = stats.value
@@ -150,6 +152,19 @@ const rowGhost = 'px-3 py-1.5 rounded bg-light-surface-container-lowest text-lig
       <div v-else-if="loadError" class="bg-light-error-container text-light-on-error-container rounded-lg p-gutter-lg">{{ loadError }}</div>
 
       <template v-else>
+        <section v-if="openDisputes.length" class="rounded-lg border border-status-disputed-text/30 bg-status-disputed-bg/60 p-gutter-lg flex flex-col gap-gutter-md">
+          <div class="flex items-center gap-gutter-sm text-status-disputed-text">
+            <span class="material-symbols-outlined text-title-lg" aria-hidden="true">gavel</span>
+            <h2 class="font-headline text-title-lg">{{ openDisputes.length }} dispute{{ openDisputes.length === 1 ? '' : 's' }} need{{ openDisputes.length === 1 ? 's' : '' }} your response</h2>
+          </div>
+          <p class="font-body text-body-md text-status-disputed-text">A vendor disputed a booking at your event. Their payment is locked until the administrator rules. Add your side and any evidence so the decision is fair.</p>
+          <ul class="flex flex-col gap-gutter-sm">
+            <li v-for="b in openDisputes" :key="b.id" class="flex flex-wrap items-center justify-between gap-gutter-sm rounded-md bg-light-surface-container-lowest border border-light-outline-variant/60 px-gutter-md py-gutter-sm">
+              <span class="font-body text-body-md text-light-primary">{{ b.event.title }} · Booking #{{ b.id }} · {{ money(b.amount) }} · vendor {{ shortAddr(b.owner) }}</span>
+              <router-link :to="'/bookings/' + b.id + '/dispute/status'" class="px-3 py-1.5 rounded bg-accent text-on-accent font-label text-label-md hover:bg-light-secondary">Respond</router-link>
+            </li>
+          </ul>
+        </section>
         <section class="bg-light-surface-container-lowest border border-light-outline-variant/60 rounded-lg p-gutter-lg md:p-gutter-xl shadow-[0_8px_24px_-4px_rgba(0,17,42,0.06)] flex flex-col lg:flex-row lg:items-center justify-between gap-gutter-lg">
           <div class="flex flex-col gap-gutter-sm">
             <div class="flex flex-wrap items-center gap-gutter-sm">
