@@ -25,7 +25,7 @@ const deciding = ref(null) // { b, payOrganiser }
 const asking = ref(null) // { b, message, hours }
 const isAdmin = computed(() => wallet.address === ADMIN_ADDRESS)
 const short = (a) => `${a.slice(0, 4)}...${a.slice(-4)}`
-const STALE_AFTER = 14 * 86400
+const STALE_AFTER = 30 * 86400
 
 async function load() {
   if (!isAdmin.value) return
@@ -53,6 +53,14 @@ async function decide() {
   const r = await act(() => chain.resolve(wallet.address, b.id, payOrganiser), { kind: 'resolve', eventId: b.eventId, bookingId: b.id, ok: payOrganiser ? 'Resolved: organiser paid.' : 'Resolved: vendor refunded.' })
   busy.value = false
   if (r) { deciding.value = null; await load() }
+}
+
+// Deadlines must end at least 2 days before the automatic-refund date, so the evidence round can finish first.
+const hoursLeft = (b) => Math.floor((b.disputedAt + STALE_AFTER - 2 * 86400 - now.value) / 3600)
+const choices = computed(() => (asking.value ? [24, 48, 72, 168].filter((h) => h <= hoursLeft(asking.value.b)) : []))
+function openAsk(b) {
+  const c = [24, 48, 72, 168].filter((h) => h <= hoursLeft(b))
+  asking.value = { b, message: '', hours: c.includes(48) ? 48 : c[0] || 0 }
 }
 
 async function askMore() {
@@ -141,7 +149,7 @@ const btn2 = 'px-gutter-md py-2 rounded bg-light-surface-container-lowest text-l
             <textarea :id="'note-' + b.id" v-model="notes[b.id]" rows="2" placeholder="Explain your decision. Both sides will see this." class="w-full rounded-md bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-2 font-body text-body-md focus:border-light-primary focus:ring-1 focus:ring-light-primary"></textarea>
           </div>
           <footer class="flex flex-wrap justify-end gap-gutter-sm">
-            <button type="button" :class="btn2" @click="asking = { b, message: '', hours: 48 }">Request more evidence</button>
+            <button type="button" :class="btn2" @click="openAsk(b)">Request more evidence</button>
             <button type="button" :class="btn2" @click="deciding = { b, payOrganiser: true }">Pay organiser</button>
             <button type="button" :class="btn1" @click="deciding = { b, payOrganiser: false }">Refund vendor</button>
           </footer>
@@ -158,13 +166,14 @@ const btn2 = 'px-gutter-md py-2 rounded bg-light-surface-container-lowest text-l
       </div>
       <div class="flex flex-col gap-1.5">
         <label for="ask-hours" class="font-label text-label-lg text-light-primary">Deadline</label>
+        <p v-if="!choices.length" class="font-body text-body-sm text-status-disputed-text">This dispute is too close to the automatic-refund date to ask for more evidence. Please rule now.</p>
         <select id="ask-hours" v-model="asking.hours" class="w-full rounded-md bg-light-surface-container-lowest border border-light-outline-variant px-gutter-md py-2.5 font-body text-body-md">
-          <option :value="24">24 hours</option><option :value="48">48 hours</option><option :value="72">72 hours</option><option :value="168">7 days</option>
+          <option v-for="h in choices" :key="h" :value="h">{{ h === 168 ? '7 days' : h + ' hours' }}</option>
         </select>
       </div>
       <template #actions>
         <button type="button" :class="btn2" @click="asking = null">Cancel</button>
-        <button type="button" :class="btn1" :disabled="busy" @click="askMore">{{ busy ? 'Sending...' : 'Send request' }}</button>
+        <button type="button" :class="btn1" :disabled="busy || !choices.length" @click="askMore">{{ busy ? 'Sending...' : 'Send request' }}</button>
       </template>
     </ModalShell>
 

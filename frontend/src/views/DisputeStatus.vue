@@ -26,7 +26,7 @@ const text = ref('')
 const files = ref([])
 const fileError = ref('')
 const busy = ref(false)
-const STALE_AFTER = 14 * 86400
+const STALE_AFTER = 30 * 86400
 
 async function load() {
   try {
@@ -129,7 +129,7 @@ async function claimStale() {
             <span class="font-body text-body-sm">Deadline: {{ when(request.deadline) }}. The funds stay locked until a decision is made.</span>
           </div>
           <div v-if="canClaimStale" class="rounded-lg bg-light-surface-container-lowest border border-light-outline-variant p-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
-            <p class="font-body text-body-md text-light-primary max-w-xl">The administrator has not ruled in 14 days. You can now take your {{ money(b.amount) }} back. No bond share is paid because nobody judged the case.</p>
+            <p class="font-body text-body-md text-light-primary max-w-xl">The administrator has not ruled in 30 days. You can now take your {{ money(b.amount) }} back. No bond share is paid because nobody judged the case.</p>
             <button type="button" class="px-gutter-md py-2 rounded bg-accent text-on-accent font-label text-label-lg hover:bg-light-secondary cursor-pointer disabled:opacity-50" :disabled="busy" @click="claimStale">{{ busy ? 'Waiting for wallet...' : 'Claim refund' }}</button>
           </div>
           <p v-else-if="open && role === 'vendor'" class="font-body text-body-sm text-light-on-surface-variant">If the administrator has not ruled by {{ when(staleAt) }}, you will be able to take your fee back.</p>

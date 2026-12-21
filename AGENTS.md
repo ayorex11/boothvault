@@ -1,58 +1,29 @@
-# Agent instructions
+# BoothVault: notes for contributors and coding agents
 
-This is a Stellar smart-contract workspace (Soroban). Each contract is a workspace member under `contracts/<name>/`.
+Escrow for event vendors on Stellar. The Soroban contract is the source of truth for money; the backend and frontend never decide who gets paid.
 
 ## Layout
 
-- `Cargo.toml` — workspace root; contract crates inherit `soroban-sdk` from here
-- `contracts/<name>/src/lib.rs` — contract implementation (`#![no_std]`)
-- `contracts/<name>/src/test.rs` — host-side unit tests
+- `contracts/escrow/src/lib.rs` – contract (`#![no_std]`). `test.rs` – host-side tests.
+- `backend/` – Axum + sqlx + PostgreSQL. `schema.sql` is applied at startup.
+- `frontend/` – Vue 3 + Vite + Tailwind. `src/chain.js` is the only place that talks to the contract.
+- `scripts/set-addresses.sh` – writes deployed contract and USDC addresses into the frontend config and the README.
 
-## Build
-
-From the workspace root:
-
-```sh
-stellar contract build
-```
-
-That compiles every `cdylib` member to WASM. Artifacts land in `target/wasm32v1-none/release/*.wasm`. Build one crate with `stellar contract build --package <name>`.
-
-Do not substitute this with `cargo build --target wasm32v1-none`. `stellar contract build` applies the flags and metadata the network expects.
-
-The `wasm32v1-none` Rust target must be installed (`rustup target add wasm32v1-none`). Rust 1.84 or newer is required for that target. Rust 1.82 and 1.83 cannot build contracts.
-
-## Test
-
-Host tests run with the normal Cargo test harness (not on-chain):
+## Commands
 
 ```sh
-cargo test
+cargo test                       # contract tests (workspace root)
+stellar contract build           # builds target/wasm32v1-none/release/escrow.wasm
+docker compose up -d db          # PostgreSQL
+cd backend && cargo run          # API on :3000
+cd frontend && npm run demo      # build and serve on :5173 (proxies /api to :3000)
 ```
 
-A single crate: `cargo test -p <name>`.
+Use `stellar contract build`, not a plain `cargo build --target ...`.
 
-## Deploy and invoke
+## Rules worth keeping
 
-On testnet, after a successful build:
-
-```sh
-stellar contract deploy \
-  --wasm target/wasm32v1-none/release/<name>.wasm \
-  --source-account <identity> \
-  --network testnet \
-  --alias <alias>
-
-stellar contract invoke \
-  --id <alias> \
-  --network testnet \
-  --source-account <identity> \
-  -- hello --to world
-```
-
-The sample `hello_world` contract exposes `hello(to: String) -> Vec<String>`. Replace that with your own functions; `stellar contract invoke --id <id> -- -h` prints the generated CLI for the deployed contract.
-
-## Further reading
-
-- https://developers.stellar.org/docs/build/smart-contracts/overview
-- https://github.com/stellar/soroban-examples
+- Any contract change means a new deployment and a new contract address. Run `scripts/set-addresses.sh` and reset the database tables.
+- Amounts are 7-decimal integers (`10 USDC = 100000000`). Convert only at the edges (`frontend/src/chainutil.js`).
+- Every mutating contract call needs `require_auth` from the right party, and a test that a wrong signer is rejected.
+- The frontend trusts a backend record only if it matches the on-chain owner or organiser.

@@ -10,7 +10,6 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
-use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 type Err = (StatusCode, String);
@@ -163,6 +162,9 @@ async fn put_me(State(db): State<PgPool>, h: HeaderMap, Json(r): Json<UpdateMe>)
     if !r.is_vendor && !r.is_organiser {
         return Err(bad("pick at least one role"));
     }
+    if r.display_name.chars().count() > 60 {
+        return Err(bad("name is too long"));
+    }
     let u = sqlx::query_as::<_, User>(
         "UPDATE users SET display_name=$2, is_vendor=$3, is_organiser=$4
          WHERE address=$1 RETURNING *",
@@ -209,6 +211,14 @@ async fn upsert_event(State(db): State<PgPool>, h: HeaderMap, Json(r): Json<NewE
     let addr = auth(&h, &db).await?;
     if r.title.trim().is_empty() {
         return Err(bad("title required"));
+    }
+    if r.title.chars().count() > 120
+        || r.description.chars().count() > 4000
+        || r.location.chars().count() > 200
+        || r.category.chars().count() > 60
+        || r.image_url.chars().count() > 500
+    {
+        return Err(bad("a field is too long"));
     }
     // One row per (on-chain id, organiser): a stranger registering an id cannot block the real organiser.
     // The app only trusts the row whose organiser matches the event on the blockchain.
@@ -350,15 +360,33 @@ async fn save_dispute(State(db): State<PgPool>, h: HeaderMap, Json(r): Json<NewD
     Ok(Json(row))
 }
 
-async fn list_disputes(State(db): State<PgPool>) -> Res<Vec<DisputeRow>> {
-    let rows = sqlx::query_as::<_, DisputeRow>("SELECT * FROM disputes ORDER BY created DESC")
+async fn list_disputes(State(db): State<PgPool>, h: HeaderMap) -> Res<Vec<DisputeRow>> {
+    let addr = auth(&h, &db).await?;
+    // Admin sees every dispute; everyone else only those they raised or that concern their own events.
+    let rows = if addr == admin_address() {
+        sqlx::query_as::<_, DisputeRow>("SELECT * FROM disputes ORDER BY created DESC")
+            .fetch_all(&db)
+            .await
+    } else {
+        sqlx::query_as::<_, DisputeRow>(
+            "SELECT d.* FROM disputes d
+             WHERE d.raised_by=$1
+                OR EXISTS (SELECT 1 FROM events e WHERE e.on_chain_id=d.event_id AND e.organiser=$1)
+             ORDER BY d.created DESC",
+        )
+        .bind(&addr)
         .fetch_all(&db)
         .await
-        .map_err(ise)?;
+    }
+    .map_err(ise)?;
     Ok(Json(rows))
 }
 
-async fn get_dispute(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<Vec<DisputeRow>> {
+async fn get_dispute(State(db): State<PgPool>, h: HeaderMap, Path(id): Path<i32>) -> Res<Vec<DisputeRow>> {
+    let addr = auth(&h, &db).await?;
+    if !is_party(&db, &addr, id).await? {
+        return Err(forbidden());
+    }
     let rows = sqlx::query_as::<_, DisputeRow>("SELECT * FROM disputes WHERE booking_id=$1")
         .bind(id)
         .fetch_all(&db)
@@ -408,8 +436,8 @@ async fn add_note(
     }
     let deadline = if r.kind == "evidence_request" {
         let d = r.deadline.ok_or_else(|| bad("deadline required"))?;
-        if d <= now() || d > now() + 14 * 24 * 3600 {
-            return Err(bad("deadline must be within the next 14 days"));
+        if d <= now() || d > now() + 7 * 24 * 3600 {
+            return Err(bad("deadline must be within the next 7 days"));
         }
         Some(d)
     } else {
@@ -441,7 +469,11 @@ async fn add_note(
     Ok(Json(row))
 }
 
-async fn list_notes(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<Vec<NoteRow>> {
+async fn list_notes(State(db): State<PgPool>, h: HeaderMap, Path(id): Path<i32>) -> Res<Vec<NoteRow>> {
+    let addr = auth(&h, &db).await?;
+    if !is_party(&db, &addr, id).await? {
+        return Err(forbidden());
+    }
     let rows = sqlx::query_as::<_, NoteRow>(
         "SELECT id,booking_id,author,kind,body,deadline,created FROM dispute_notes WHERE booking_id=$1 ORDER BY id",
     )
@@ -582,7 +614,11 @@ async fn logout(State(db): State<PgPool>, h: HeaderMap) -> Result<StatusCode, Er
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_evidence(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<Vec<EvidenceMeta>> {
+async fn list_evidence(State(db): State<PgPool>, h: HeaderMap, Path(id): Path<i32>) -> Res<Vec<EvidenceMeta>> {
+    let addr = auth(&h, &db).await?;
+    if !is_party(&db, &addr, id).await? {
+        return Err(forbidden());
+    }
     let rows = sqlx::query_as::<_, EvidenceMeta>(
         "SELECT id,booking_id,uploader,filename,mime,size,sha256,created FROM evidence WHERE booking_id=$1 ORDER BY id",
     )
@@ -593,7 +629,17 @@ async fn list_evidence(State(db): State<PgPool>, Path(id): Path<i32>) -> Res<Vec
     Ok(Json(rows))
 }
 
-async fn evidence_file(State(db): State<PgPool>, Path(id): Path<i32>) -> Result<impl IntoResponse, Err> {
+async fn evidence_file(State(db): State<PgPool>, h: HeaderMap, Path(id): Path<i32>) -> Result<impl IntoResponse, Err> {
+    let addr = auth(&h, &db).await?;
+    let booking_id = sqlx::query_scalar::<_, i32>("SELECT booking_id FROM evidence WHERE id=$1")
+        .bind(id)
+        .fetch_optional(&db)
+        .await
+        .map_err(ise)?
+        .ok_or((StatusCode::NOT_FOUND, "not found".to_string()))?;
+    if !is_party(&db, &addr, booking_id).await? {
+        return Err(forbidden());
+    }
     let (mime, data) = sqlx::query_as::<_, (String, Vec<u8>)>("SELECT mime, data FROM evidence WHERE id=$1")
         .bind(id)
         .fetch_optional(&db)
@@ -607,6 +653,38 @@ async fn evidence_file(State(db): State<PgPool>, Path(id): Path<i32>) -> Result<
         ],
         data,
     ))
+}
+
+/// Is this wallet involved in the dispute on `booking_id`? That means the admin, the vendor who
+/// raised it, or the organiser of its event. Note: the backend does not read the blockchain, so
+/// this is only as strong as the saved records. It stops casual scraping, not a determined faker.
+async fn is_party(db: &PgPool, addr: &str, booking_id: i32) -> Result<bool, Err> {
+    if addr == admin_address() {
+        return Ok(true);
+    }
+    let rows = sqlx::query_as::<_, (String, i32)>("SELECT raised_by, event_id FROM disputes WHERE booking_id=$1")
+        .bind(booking_id)
+        .fetch_all(db)
+        .await
+        .map_err(ise)?;
+    if rows.iter().any(|r| r.0 == addr) {
+        return Ok(true);
+    }
+    for (_, event_id) in &rows {
+        let organisers = sqlx::query_scalar::<_, String>("SELECT organiser FROM events WHERE on_chain_id=$1")
+            .bind(*event_id)
+            .fetch_all(db)
+            .await
+            .map_err(ise)?;
+        if organisers.iter().any(|o| o == addr) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn forbidden() -> Err {
+    (StatusCode::FORBIDDEN, "not a party to this dispute".to_string())
 }
 
 async fn health() -> &'static str {
@@ -626,15 +704,21 @@ async fn main() {
         .execute(&pool)
         .await
         .expect("schema failed");
-    // Remove expired sign-in challenges and sessions.
-    let _ = sqlx::query("DELETE FROM challenges WHERE expires < $1")
-        .bind(now())
-        .execute(&pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM sessions WHERE expires < $1")
-        .bind(now())
-        .execute(&pool)
-        .await;
+    // Remove expired sign-in challenges and sessions now, then once an hour.
+    let cleaner = pool.clone();
+    tokio::spawn(async move {
+        loop {
+            let _ = sqlx::query("DELETE FROM challenges WHERE expires < $1")
+                .bind(now())
+                .execute(&cleaner)
+                .await;
+            let _ = sqlx::query("DELETE FROM sessions WHERE expires < $1")
+                .bind(now())
+                .execute(&cleaner)
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    });
 
     let app = Router::new()
         .route("/health", get(health))
@@ -653,7 +737,6 @@ async fn main() {
         .route("/disputes/{id}/evidence", get(list_evidence).post(add_evidence))
         .route("/evidence/{id}/file", get(evidence_file))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
-        .layer(CorsLayer::permissive())
         .with_state(pool);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();

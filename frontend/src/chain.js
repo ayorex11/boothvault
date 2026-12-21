@@ -95,6 +95,7 @@ export async function getStats(addr) {
 }
 export const hasBooth = async (eventId, who) => Boolean(await read('has_booth', [A.u32(eventId), A.addr(who)]))
 export const bookedThatDay = async (who, eventTime) => Boolean(await read('booked_that_day', [A.addr(who), A.u64(eventTime)]))
+export const hostingThatDay = async (who, eventTime) => Boolean(await read('hosting_that_day', [A.addr(who), A.u64(eventTime)]))
 export const eventCount = async () => num(await read('event_count'))
 export const bookingCount = async () => num(await read('booking_count'))
 

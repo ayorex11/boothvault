@@ -2,6 +2,13 @@
 let token = ''
 export const setToken = (t) => { token = t }
 
+/** Download a protected file with the signed-in wallet's session. */
+export async function fetchBlob(path) {
+  const res = await fetch('/api' + path, { headers: token ? { authorization: 'Bearer ' + token } : {} })
+  if (!res.ok) throw new Error(res.statusText)
+  return res.blob()
+}
+
 /** Upload one file as the raw request body (used for dispute evidence). */
 export async function upload(path, file) {
   const res = await fetch('/api' + path, {

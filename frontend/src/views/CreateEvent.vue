@@ -160,7 +160,8 @@
               </div>
             </div>
 
-            <div class="rounded-md bg-light-surface-container-low p-gutter-md flex items-center justify-between gap-gutter-sm">
+            <p v-if="hostBusy" role="alert" class="rounded-md bg-status-disputed-bg/60 border border-status-disputed-text/25 px-gutter-md py-2 font-body text-body-sm text-status-disputed-text">You already host an event on this date. Organisers can host one event per date, so pick a different day, or cancel your other event first.</p>
+          <div class="rounded-md bg-light-surface-container-low p-gutter-md flex items-center justify-between gap-gutter-sm">
               <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant">Maximum escrow if all booths sell</span>
               <span id="calc-max-escrow" data-design-text-token="title-md" class="font-headline text-title-md text-light-primary tabular-nums">{{ maxEscrow }}</span>
             </div>
@@ -366,12 +367,21 @@ const maxEscrow = computed(() => {
 })
 const policy = computed(() => POLICIES.find((p) => p.id === f.policy) || POLICIES[0])
 const eventTime = computed(() => Math.floor(new Date(`${f.date}T${f.time}`).getTime() / 1000))
+// An organiser can host one event per date. Warn on the date field instead of after four steps.
+const hostBusy = ref(false)
+async function checkHost() {
+  if (!wallet.address || !f.date || !f.time || Number.isNaN(eventTime.value)) { hostBusy.value = false; return }
+  hostBusy.value = await chain.hostingThatDay(wallet.address, eventTime.value).catch(() => false)
+}
+watch(() => [wallet.address, f.date, f.time], checkHost)
+onMounted(checkHost)
 const dateShort = computed(() => (f.date ? new Date(eventTime.value * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'Date'))
 const whenLabel = computed(() => (f.date ? new Date(eventTime.value * 1000).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }) : '—'))
 const windowText = computed(() => windowLabel(Number(f.window)))
 const usd = (v) => { try { return money(toUnits(v || '0')) } catch { return '—' } }
 
 function validate() {
+  if (hostBusy.value) return 'You already host an event on that date. Pick a different date, or cancel your other event first.'
   if (!f.title.trim()) return 'Give your event a title.'
   if (!/^\d+$/.test(String(f.booths)) || Number(f.booths) < 1) return 'Booths must be a whole number, at least 1.'
   try { if (toUnits(f.price) <= 0n) return 'Booth price must be more than zero.' } catch (e) { return e.message }

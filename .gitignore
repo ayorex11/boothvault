@@ -1,17 +1,15 @@
-# Rust's output directory
-target
+# Rust build output
+target/
 
-# Local settings
-.soroban
-.stellar
-target/
+# Node
 node_modules/
+dist/
+
+# Local settings and secrets
 .env
-*.wasm
 .stellar/
-target/
-node_modules/
-.env
+.soroban/
+
+# Generated
 *.wasm
-.stellar/
 test_snapshots/

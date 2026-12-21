@@ -11,7 +11,9 @@ const TTL_EXTEND: u32 = 2_500_000;
 const DAY: u64 = 86_400;
 const MAX_DISPUTE_WINDOW: u64 = 30 * DAY; // an organiser cannot lock vendor money for longer
 const MAX_BOOKING_AHEAD: u64 = 365 * DAY; // events can be created at most a year ahead
-const ADMIN_TIMEOUT: u64 = 14 * DAY; // after this, a vendor can claim back a disputed fee
+const ADMIN_TIMEOUT: u64 = 30 * DAY; // after this, a vendor can claim back a disputed fee
+// "Same date" means the same calendar day in West Africa Time (UTC+1), the pilot market.
+const DAY_OFFSET: u64 = 3_600;
 const BPS: i128 = 10_000;
 const ROYALTY_BPS: i128 = 500; // 5% of resale price to the organiser
 const MAX_RESALE_BPS: i128 = 15_000; // resale price capped at 150% of face value
@@ -35,6 +37,7 @@ pub enum Error {
     AlreadyBooked = 13,
     TooLate = 14,
     SameDay = 15,
+    HostBusy = 16,
 }
 
 #[contracttype]
@@ -51,6 +54,8 @@ pub enum DataKey {
     Slot(u32, Address),
     /// Which booking a wallet holds on a given date (days since 1970, UTC).
     Day(Address, u64),
+    /// Which event an organiser hosts on a given date.
+    HostDay(Address, u64),
 }
 
 #[contracttype]
@@ -263,6 +268,10 @@ fn take_slot(env: &Env, event_id: u32, who: &Address) {
     env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND);
 }
 
+fn day_of(event_time: u64) -> u64 {
+    (event_time + DAY_OFFSET) / DAY
+}
+
 /// True if this wallet already holds a live booking at another event on the same date.
 /// A booking stops counting once it is cancelled, refunded, sold, released, or its event is cancelled.
 fn day_blocked(env: &Env, who: &Address, day: u64) -> bool {
@@ -277,6 +286,20 @@ fn day_blocked(env: &Env, who: &Address, day: u64) -> bool {
 fn take_day(env: &Env, who: &Address, day: u64, booking_id: u32) {
     let key = DataKey::Day(who.clone(), day);
     env.storage().persistent().set(&key, &booking_id);
+    env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND);
+}
+
+/// True if this organiser already hosts a live (not cancelled) event on that date.
+fn host_busy(env: &Env, who: &Address, day: u64) -> bool {
+    let id: Option<u32> = env.storage().persistent().get(&DataKey::HostDay(who.clone(), day));
+    let Some(id) = id else { return false };
+    let event: Option<Event> = env.storage().persistent().get(&DataKey::Event(id));
+    matches!(event, Some(e) if !e.cancelled)
+}
+
+fn take_host_day(env: &Env, who: &Address, day: u64, event_id: u32) {
+    let key = DataKey::HostDay(who.clone(), day);
+    env.storage().persistent().set(&key, &event_id);
     env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND);
 }
 
@@ -335,6 +358,11 @@ impl EscrowContract {
         if dispute_window > MAX_DISPUTE_WINDOW || event_time > env.ledger().timestamp() + MAX_BOOKING_AHEAD {
             panic_with_error!(&env, Error::InvalidInput);
         }
+        // One event per organiser per date. Checked before any money moves.
+        let host_day = day_of(event_time);
+        if host_busy(&env, &organiser, host_day) {
+            panic_with_error!(&env, Error::HostBusy);
+        }
         if bond > 0 {
             token_client(&env).transfer(&organiser, &env.current_contract_address(), &bond);
         }
@@ -358,6 +386,7 @@ impl EscrowContract {
             penalised: false,
         };
         save_event(&env, id, &e);
+        take_host_day(&env, &organiser, host_day, id);
         let mut s = load_stats(&env, &organiser);
         s.events_created += 1;
         save_stats(&env, &organiser, &s);
@@ -376,7 +405,7 @@ impl EscrowContract {
         if has_slot(&env, event_id, &vendor) {
             panic_with_error!(&env, Error::AlreadyBooked);
         }
-        let day = e.event_time / DAY;
+        let day = day_of(e.event_time);
         if day_blocked(&env, &vendor, day) {
             panic_with_error!(&env, Error::SameDay);
         }
@@ -527,7 +556,7 @@ impl EscrowContract {
         Disputed { booking_id }.publish(&env);
     }
 
-    /// If the admin has not ruled within 14 days, the vendor can take their fee back.
+    /// If the admin has not ruled within 30 days, the vendor can take their fee back.
     /// No bond share is paid, because nobody judged the case.
     pub fn claim_stale_dispute(env: Env, booking_id: u32) {
         let mut b = load_booking(&env, booking_id);
@@ -717,7 +746,7 @@ impl EscrowContract {
         if has_slot(&env, b.event_id, &buyer) {
             panic_with_error!(&env, Error::AlreadyBooked);
         }
-        if day_blocked(&env, &buyer, e.event_time / DAY) {
+        if day_blocked(&env, &buyer, day_of(e.event_time)) {
             panic_with_error!(&env, Error::SameDay);
         }
         if e.cancelled {
@@ -739,7 +768,7 @@ impl EscrowContract {
         b.ask = 0;
         save_booking(&env, booking_id, &b);
         take_slot(&env, b.event_id, &buyer);
-        take_day(&env, &buyer, e.event_time / DAY, booking_id);
+        take_day(&env, &buyer, day_of(e.event_time), booking_id);
         Sold { booking_id, seller, buyer, price }.publish(&env);
     }
 
@@ -758,9 +787,14 @@ impl EscrowContract {
         has_slot(&env, event_id, &who)
     }
 
+    /// True if this organiser already hosts a live event on the date of `event_time`.
+    pub fn hosting_that_day(env: Env, who: Address, event_time: u64) -> bool {
+        host_busy(&env, &who, day_of(event_time))
+    }
+
     /// True if this wallet already holds a live booking on the date of `event_time`.
     pub fn booked_that_day(env: Env, who: Address, event_time: u64) -> bool {
-        day_blocked(&env, &who, event_time / DAY)
+        day_blocked(&env, &who, day_of(event_time))
     }
 
     pub fn get_stats(env: Env, organiser: Address) -> Stats {

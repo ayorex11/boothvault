@@ -1,8 +1,8 @@
 #![cfg(test)]
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, Ledger as _},
-    token, Address, Env,
+    testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
+    token, Address, Env, IntoVal,
 };
 
 const PRICE: i128 = 100;
@@ -56,6 +56,16 @@ fn setup() -> Ctx {
 fn create_on(ctx: &Ctx, offset: u64) -> u32 {
     ctx.client
         .create_event(&ctx.organiser, &PRICE, &5, &(EVENT_TIME + offset), &WINDOW, &0, &FULL_BEFORE, &HALF_BEFORE)
+}
+
+/// A brand-new organiser, so a test can hold several events on the same date.
+fn other(ctx: &Ctx) -> Address {
+    Address::generate(&ctx.env)
+}
+
+fn create_by(ctx: &Ctx, who: &Address, capacity: u32) -> u32 {
+    ctx.client
+        .create_event(who, &PRICE, &capacity, &EVENT_TIME, &WINDOW, &0, &FULL_BEFORE, &HALF_BEFORE)
 }
 
 fn create(ctx: &Ctx, capacity: u32, bond: i128) -> u32 {
@@ -190,7 +200,7 @@ fn sold_out_and_booking_closed() {
     ctx.client.book(&ctx.vendor, &ev);
     assert!(ctx.client.try_book(&ctx.vendor, &ev).is_err());
 
-    let ev2 = create(&ctx, 5, 0);
+    let ev2 = create_by(&ctx, &other(&ctx), 5);
     set_time(&ctx.env, EVENT_TIME);
     assert!(ctx.client.try_book(&ctx.vendor, &ev2).is_err());
 }
@@ -410,7 +420,7 @@ fn organiser_win_keeps_the_whole_bond() {
 fn one_booking_per_date_across_events() {
     let ctx = setup();
     let first = create(&ctx, 5, 0);
-    let same_date = create(&ctx, 5, 0);
+    let same_date = create_by(&ctx, &other(&ctx), 5);
     let next_week = create_on(&ctx, 7 * DAY_SECS);
     ctx.client.book(&ctx.vendor, &first);
     assert!(ctx.client.try_book(&ctx.vendor, &same_date).is_err());
@@ -422,8 +432,8 @@ fn one_booking_per_date_across_events() {
 fn cancelling_a_booking_or_an_event_frees_the_date() {
     let ctx = setup();
     let first = create(&ctx, 5, 0);
-    let second = create(&ctx, 5, 0);
-    let third = create(&ctx, 5, 0);
+    let second = create_by(&ctx, &other(&ctx), 5);
+    let third = create_by(&ctx, &other(&ctx), 5);
     let bk = ctx.client.book(&ctx.vendor, &first);
     ctx.client.cancel_booking(&bk);
     let bk2 = ctx.client.book(&ctx.vendor, &second); // freed by the vendor's own cancellation
@@ -438,7 +448,7 @@ fn cancelling_a_booking_or_an_event_frees_the_date() {
 fn selling_a_booking_moves_the_date_to_the_buyer() {
     let ctx = setup();
     let first = create(&ctx, 5, 0);
-    let other = create(&ctx, 5, 0);
+    let other = create_by(&ctx, &other(&ctx), 5);
     let bk = ctx.client.book(&ctx.vendor, &first);
     ctx.client.list_booking(&bk, &100);
     ctx.client.buy_booking(&ctx.buyer, &bk, &100);
@@ -450,7 +460,7 @@ fn selling_a_booking_moves_the_date_to_the_buyer() {
 fn cannot_buy_a_booking_on_a_date_you_already_hold() {
     let ctx = setup();
     let first = create(&ctx, 5, 0);
-    let other = create(&ctx, 5, 0);
+    let other = create_by(&ctx, &other(&ctx), 5);
     let _mine = ctx.client.book(&ctx.buyer, &first);
     let theirs = ctx.client.book(&ctx.vendor, &other);
     ctx.client.list_booking(&theirs, &100);
@@ -495,11 +505,114 @@ fn vendor_can_reclaim_after_the_admin_goes_silent() {
     ctx.client.confirm_completion(&ev);
     ctx.client.raise_dispute(&bk);
 
-    set_time(&ctx.env, EVENT_TIME + 10 + 14 * DAY_SECS - 1);
+    set_time(&ctx.env, EVENT_TIME + 10 + 30 * DAY_SECS - 1);
     assert!(ctx.client.try_claim_stale_dispute(&bk).is_err());
-    set_time(&ctx.env, EVENT_TIME + 10 + 14 * DAY_SECS);
+    set_time(&ctx.env, EVENT_TIME + 10 + 30 * DAY_SECS);
     ctx.client.claim_stale_dispute(&bk);
     assert_eq!(bal(&ctx, &ctx.vendor), 1_000);
     assert_eq!(ctx.client.get_booking(&bk).status, BookingStatus::Refunded);
     assert!(ctx.client.try_resolve(&bk, &true).is_err()); // too late for the admin now
+}
+
+// ---- the wrong person's signature must be rejected ----
+// `mock_auths` replaces the blanket approval used elsewhere: only the named wallet signs.
+
+#[test]
+fn only_the_admin_can_resolve_a_dispute() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+    set_time(&ctx.env, EVENT_TIME + 10);
+    ctx.client.confirm_completion(&ev);
+    ctx.client.raise_dispute(&bk);
+
+    // the vendor signs, the admin does not
+    ctx.env.mock_auths(&[MockAuth {
+        address: &ctx.vendor,
+        invoke: &MockAuthInvoke {
+            contract: &ctx.client.address,
+            fn_name: "resolve",
+            args: (bk, false).into_val(&ctx.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(ctx.client.try_resolve(&bk, &false).is_err());
+    assert_eq!(ctx.client.get_booking(&bk).status, BookingStatus::Disputed);
+}
+
+#[test]
+fn only_the_vendor_can_claim_a_stale_dispute() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    let bk = ctx.client.book(&ctx.vendor, &ev);
+    set_time(&ctx.env, EVENT_TIME + 10);
+    ctx.client.confirm_completion(&ev);
+    ctx.client.raise_dispute(&bk);
+    set_time(&ctx.env, EVENT_TIME + 10 + 30 * DAY_SECS);
+
+    // the organiser signs, not the vendor who owns the booking
+    ctx.env.mock_auths(&[MockAuth {
+        address: &ctx.organiser,
+        invoke: &MockAuthInvoke {
+            contract: &ctx.client.address,
+            fn_name: "claim_stale_dispute",
+            args: (bk,).into_val(&ctx.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(ctx.client.try_claim_stale_dispute(&bk).is_err());
+}
+
+#[test]
+fn only_the_organiser_can_cancel_their_event() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    ctx.env.mock_auths(&[MockAuth {
+        address: &ctx.vendor,
+        invoke: &MockAuthInvoke {
+            contract: &ctx.client.address,
+            fn_name: "cancel_event",
+            args: (ev,).into_val(&ctx.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(ctx.client.try_cancel_event(&ev).is_err());
+    assert!(!ctx.client.get_event(&ev).cancelled);
+}
+
+#[test]
+fn organiser_can_host_only_one_event_per_date() {
+    let ctx = setup();
+    create(&ctx, 5, 0);
+    assert!(ctx.client.hosting_that_day(&ctx.organiser, &EVENT_TIME));
+    // the same organiser on the same date is refused
+    assert!(ctx
+        .client
+        .try_create_event(&ctx.organiser, &PRICE, &5, &EVENT_TIME, &WINDOW, &0, &FULL_BEFORE, &HALF_BEFORE)
+        .is_err());
+    // a different date is fine, and so is a different organiser on the first date
+    create_on(&ctx, 2 * DAY_SECS);
+    create_by(&ctx, &other(&ctx), 5);
+}
+
+#[test]
+fn cancelling_an_event_frees_the_organisers_date() {
+    let ctx = setup();
+    let ev = create(&ctx, 5, 0);
+    ctx.client.cancel_event(&ev);
+    assert!(!ctx.client.hosting_that_day(&ctx.organiser, &EVENT_TIME));
+    create(&ctx, 5, 0); // allowed again
+}
+
+#[test]
+fn a_refused_event_does_not_use_up_the_date() {
+    let ctx = setup();
+    // an over-long dispute window is refused...
+    assert!(ctx
+        .client
+        .try_create_event(&ctx.organiser, &PRICE, &5, &EVENT_TIME, &u64::MAX, &0, &FULL_BEFORE, &HALF_BEFORE)
+        .is_err());
+    // ...and the date is still free afterwards
+    assert!(!ctx.client.hosting_that_day(&ctx.organiser, &EVENT_TIME));
+    create(&ctx, 5, 0);
 }

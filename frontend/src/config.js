@@ -2,7 +2,7 @@
 export const NETWORK_PASSPHRASE = 'Test SDF Network ; September 2015'
 export const RPC_URL = import.meta.env.VITE_RPC_URL || 'https://soroban-testnet.stellar.org'
 export const CONTRACT_ID =
-  import.meta.env.VITE_CONTRACT_ID || 'CCWF2IY57EYOXTXDCYQV4V2HPYXGYR5KVZIDSPGL2NACSBSRTF4SOSMQ'
+  import.meta.env.VITE_CONTRACT_ID || 'CC2J36UVGG57LMKV22MWQXC3OMGEXC5HBXLEY33EQO4AOUMYCSE6JRAS'
 export const TOKEN_ID =
   import.meta.env.VITE_TOKEN_ID || 'CCRGHKHK2N63KEAGNMTLUYBLSKOV2YWESPAFXAZLY23VY4KCGJHDB4EC'
 export const EXPLORER = 'https://stellar.expert/explorer/testnet'
