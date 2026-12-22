@@ -512,7 +512,7 @@ const ALLOWED_TYPES: [&str; 8] = [
 
 fn admin_address() -> String {
     std::env::var("ADMIN_ADDRESS")
-        .unwrap_or_else(|_| "GACANLDJRLMCBE5W7VFRBV5T44ISAZZFJSPRGIP3B6CSTWHVHPJTTNQ6".to_string())
+        .unwrap_or_else(|_| "GCX72CQE22QXUTBX2EATA4HOPYVG4D3M7BA4PD3C7Z3PZTBSX72U2B63".to_string())
 }
 
 /// The raw file is the request body. The vendor, the event's organiser and the admin may add evidence.

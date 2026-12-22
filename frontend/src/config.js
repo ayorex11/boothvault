@@ -7,6 +7,6 @@ export const TOKEN_ID =
   import.meta.env.VITE_TOKEN_ID || 'CCRGHKHK2N63KEAGNMTLUYBLSKOV2YWESPAFXAZLY23VY4KCGJHDB4EC'
 export const EXPLORER = 'https://stellar.expert/explorer/testnet'
 // Public, funded testnet account used only to simulate read-only contract calls.
-export const READ_ACCOUNT = 'GACANLDJRLMCBE5W7VFRBV5T44ISAZZFJSPRGIP3B6CSTWHVHPJTTNQ6'
+export const READ_ACCOUNT = 'GCX72CQE22QXUTBX2EATA4HOPYVG4D3M7BA4PD3C7Z3PZTBSX72U2B63'
 // The account that can resolve disputes (set when the contract was deployed).
-export const ADMIN_ADDRESS = import.meta.env.VITE_ADMIN_ADDRESS || 'GACANLDJRLMCBE5W7VFRBV5T44ISAZZFJSPRGIP3B6CSTWHVHPJTTNQ6'
+export const ADMIN_ADDRESS = import.meta.env.VITE_ADMIN_ADDRESS || 'GCX72CQE22QXUTBX2EATA4HOPYVG4D3M7BA4PD3C7Z3PZTBSX72U2B63'
