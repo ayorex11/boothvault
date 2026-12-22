@@ -10,8 +10,8 @@ Vendors at pop-up markets and bazaars usually pay booth fees up front and hope t
 
 | | |
 |---|---|
-| Escrow contract | <!-- CONTRACT_ID -->`CC2J36UVGG57LMKV22MWQXC3OMGEXC5HBXLEY33EQO4AOUMYCSE6JRAS`<!-- /CONTRACT_ID --> |
-| USDC token contract (Circle testnet USDC) | <!-- USDC_ID -->`CCRGHKHK2N63KEAGNMTLUYBLSKOV2YWESPAFXAZLY23VY4KCGJHDB4EC`<!-- /USDC_ID --> |
+| Escrow contract | <!-- CONTRACT_ID -->`CCF7C6Z55YOE5VLXM7KC3XAQIDMARUNLV3NHRXA42YMVYZWNKUS5SAQB`<!-- /CONTRACT_ID --> |
+| USDC token contract (Circle testnet USDC) | <!-- USDC_ID -->`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`<!-- /USDC_ID --> |
 | USDC issuer | `GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5` |
 
 Look any address up on [stellar.expert](https://stellar.expert/explorer/testnet). Every deposit, release and refund in the app links to its transaction there.
