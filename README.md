@@ -179,6 +179,20 @@ They cover the money paths (release, refunds, bond shares, resale, cancellation 
 - **Evidence is private and fingerprinted.** Files need a sign-in and are visible only to the vendor, the organiser and the administrator. Each file gets a SHA-256 fingerprint so a swapped file is detectable.
 - **The organiser confirms the event, and the vendor can contest it.** The confirmation deadline is the same length as the dispute window, so with a 2-minute demo window the organiser has 2 minutes after the start to confirm. Real events should use 24 to 72 hours.
 
+
+## Who it's for, and what comes next
+
+BoothVault is for the people who run and sell at small recurring events: pop-up markets, bazaars, craft fairs and trade stalls. Vendors typically pay a booth fee weeks ahead, by bank transfer, to an organiser they may not know. If the event is cancelled or goes wrong, getting that money back depends on goodwill. BoothVault gives vendors a guarantee and gives honest organisers a way to prove they are reliable, through a staked bond and a public track record.
+
+**How it could sustain itself (not built; the contract is deliberately fee-free for now):**
+
+- A small fee, for example 1 to 2%, taken only when a payment is released to the organiser after a successful event, so the platform earns only when both sides are satisfied.
+- A share of the resale royalty on resold bookings.
+- Paid tools for operators who run many events: recurring-event templates, vendor lists and reports.
+- Optional identity-verified organiser badges, which would also address the one-wallet-per-person limit described below.
+
+**Next technical steps:** an indexer so listings scale beyond demo size, mainnet deployment after an audit, and local on- and off-ramps so vendors can pay and withdraw in local currency.
+
 ## Known limitations
 
 Honest about what a hackathon build does not do:
